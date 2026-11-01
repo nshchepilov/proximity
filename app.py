@@ -896,4 +896,11 @@ def index():
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+# Ярлык запуска (run.bat) выставляет этот флаг: после старта сервера
+# автоматически открываем интерфейс в браузере по умолчанию.
+if os.environ.get("PROXIMITY_OPEN_BROWSER") == "1":
+    import webbrowser  # noqa: PLC0415 — нужен только при запуске ярлыком
+
+    threading.Timer(1.5, lambda: webbrowser.open("http://127.0.0.1:8765")).start()
+
 uvicorn.run(app, host="127.0.0.1", port=8765)
