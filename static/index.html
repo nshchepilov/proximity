@@ -70,12 +70,36 @@
   .openbtn:hover { color:var(--text); border-color:var(--acc); }
   .upbtn { background:#0d1017; border:1px solid var(--line); border-radius:5px; color:var(--acc); font-size:11.5px; padding:3px 9px; cursor:pointer; flex:none; }
   .upbtn:hover { color:var(--text); }
+  .diffbtn { background:#0d1017; border:1px solid var(--line); border-radius:5px; color:var(--warn); font-size:11.5px; padding:3px 9px; cursor:pointer; flex:none; }
+  .diffbtn:hover { color:var(--text); border-color:var(--acc); }
   .expand-hint { color:var(--dim); font-size:12.5px; }
+  .modal-backdrop { position:fixed; inset:0; display:none; align-items:center; justify-content:center; padding:24px; background:rgba(6,9,14,.72); z-index:1000; }
+  .modal-backdrop.open { display:flex; }
+  .modal { display:flex; flex-direction:column; width:min(1180px,100%); max-height:90vh; background:var(--panel); border:1px solid var(--line); border-radius:10px; box-shadow:0 18px 50px rgba(0,0,0,.45); }
+  .modal-head { display:flex; align-items:center; gap:12px; padding:12px 14px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  .modal-title { font-weight:600; }
+  .modal-sub { color:var(--dim); font-size:12.5px; font-family:Consolas, monospace; word-break:break-all; }
+  .modal-body { overflow:auto; padding:14px; }
+  .diff-summary { color:var(--dim); font-size:13px; margin-bottom:12px; }
+  .diff-summary b { color:var(--text); }
+  .diff-section { margin-bottom:16px; }
+  .diff-title { font-weight:600; margin-bottom:8px; }
+  .diff-cols { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .diff-col { background:#141922; border:1px solid var(--line); border-radius:8px; padding:10px; min-width:0; }
+  .diff-col-head { color:var(--dim); font-size:12px; margin-bottom:6px; }
+  .diff-list { display:flex; flex-direction:column; gap:3px; }
+  .diff-item { font-family:Consolas, monospace; font-size:12.5px; word-break:break-all; }
+  .diff-size { color:var(--dim); }
+  .diff-empty { color:var(--dim); font-size:12.5px; }
+  .diff-folder { border-top:1px solid var(--line); padding-top:10px; margin-top:10px; }
+  .diff-folder:first-of-type { border-top:none; padding-top:0; margin-top:0; }
+  .diff-folder-head { font-family:Consolas, monospace; font-size:12.5px; margin-bottom:8px; word-break:break-all; }
+  .diff-missing { color:var(--warn); font-weight:600; margin-bottom:8px; }
 </style>
 </head>
 <body>
 <header>
-  <h1>proximity</h1>
+  <h1>proximity<span id="verLabel" style="font-size:12px;font-weight:400;color:#8a93a6;margin-left:8px"></span></h1>
   <span class="root" id="rootLabel"></span>
   <button class="primary" id="btnScan">Запустить скан</button>
   <button id="btnRefreshCfg">Обновить</button>
@@ -102,6 +126,7 @@
 <div class="tabs">
   <div class="tab active" data-tab="dups">Дубликаты файлов</div>
   <div class="tab" data-tab="folders">Схожие папки</div>
+  <div class="tab" data-tab="trash">Корзина папок</div>
 </div>
 
 <main>
@@ -164,7 +189,40 @@
 
     <div id="foldersList"></div>
   </section>
+
+  <!-- ================= КОРЗИНА ПАПОК ================= -->
+  <section id="tab-trash" style="display:none;">
+    <div class="card controls">
+      <label class="ctl" style="flex:1;min-width:260px;">Папка «корзины»
+        <input type="text" id="trashPath" placeholder="D:\Photo\_delete" style="flex:1;">
+      </label>
+      <button id="btnTrashSave">Сохранить корзину</button>
+      <label class="ctl">Файлов в папке минимум<input type="number" id="dupMinFiles" value="20" min="1"></label>
+      <button class="primary" id="btnDupFolders">Найти дубли</button>
+    </div>
+    <div class="hint">Правила: имя папки совпадает на 100%; содержимое (рекурсивно, со всеми подпапками) совпадает полностью; файлы считаются одинаковыми по имени и хешу. Слева — папка, которую предлагаем СОХРАНИТЬ (самый короткий полный путь), справа — дубликаты на перенос. «Удаление» = перемещение в папку корзины с именем del_00_имя…; если папок больше одной за раз — они кладутся в подпапку корзины grp_del_…</div>
+
+    <div class="card" id="dupSumCard" style="display:none;">
+      <div class="summary" id="dupSummary"></div>
+      <span style="flex:1"></span>
+      <button class="primary" id="btnMoveDups">🗑 Переместить отмеченные в корзину</button>
+    </div>
+
+    <div id="dupFoldersList"></div>
+  </section>
 </main>
+
+<div class="modal-backdrop" id="diffModal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="diffTitle">
+    <div class="modal-head">
+      <span class="modal-title" id="diffTitle">Diff папок</span>
+      <span class="modal-sub" id="diffSubtitle"></span>
+      <span style="flex:1"></span>
+      <button id="btnDiffClose">Закрыть ✕</button>
+    </div>
+    <div class="modal-body" id="diffBody"></div>
+  </div>
+</div>
 
 <script>
 const $ = s => document.querySelector(s);
@@ -174,8 +232,10 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':
 document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
   t.classList.add('active');
-  $('#tab-dups').style.display = t.dataset.tab === 'dups' ? '' : 'none';
-  $('#tab-folders').style.display = t.dataset.tab === 'folders' ? '' : 'none';
+  ['dups', 'folders', 'trash'].forEach(name => {
+    $('#tab-' + name).style.display = t.dataset.tab === name ? '' : 'none';
+  });
+  if (t.dataset.tab === 'trash' && !dupGroupsData) loadDupFolders();
 });
 
 $('#threshVal') && ($('#foldThresh').oninput = e => $('#threshVal').textContent = e.target.value + '%');
@@ -220,6 +280,7 @@ function schedule(ms) { clearTimeout(pollTimer); pollTimer = setTimeout(pollStat
 async function pollStatus() {
   try {
     const s = await (await fetch('/api/status')).json();
+    if (s.version) $('#verLabel').textContent = 'v' + s.version;
     setStatus(s.phase, s.progress, s.message);
     $('#actMeta').textContent =
       `Корень: ${s.root} · файлов в кэше: ${Number(s.db_file_count||0).toLocaleString('ru')}` +
@@ -230,7 +291,7 @@ async function pollStatus() {
     if (busy) {
       schedule(1500);
     } else {
-      if (s.phase === 'done' && lastPhase !== 'done') { loadDups(); loadFolders(); }
+      if (s.phase === 'done' && lastPhase !== 'done') { loadDups(); loadFolders(); if (dupGroupsData) loadDupFolders(); }
       schedule(5000);
     }
     lastPhase = s.phase;
@@ -334,6 +395,7 @@ function renderFolders() {
         <span class="badge">A: ${p.count_a} ф.</span>
         <span class="badge">B: ${p.count_b} ф.</span>
         <span class="path" style="flex:1;min-width:200px;">${esc(p.a)} ↔ ${esc(p.b)}</span>
+        <button class="diffbtn" data-diffa="${esc(p.a)}" data-diffb="${esc(p.b)}" title="Показать различия по папкам и файлам">⇄ diff</button>
         <button class="upbtn" data-upa="${esc(p.a)}" data-upb="${esc(p.b)}" title="Сравнить родительские папки A и B (подъём на уровень выше)">⬆ ур.</button>
         <button class="openbtn" data-open="${esc(p.a)}" title="Открыть папку A в проводнике">📁 A</button>
         <button class="openbtn" data-open="${esc(p.b)}" title="Открыть папку B в проводнике">📁 B</button>
@@ -366,6 +428,7 @@ function expandRowHtml(p, isTop, chipsHtml) {
       <span class="badge">${isTop ? 'деревья целиком' : 'подпапки'}</span>
       <span class="path" style="flex:1;min-width:200px;">${esc(p.a)} ↔ ${esc(p.b)}</span>
       ${isTop ? '' : `<button class="upbtn" data-upa="${esc(p.a)}" data-upb="${esc(p.b)}" title="Сравнить родительские папки этой пары (подъём ещё на уровень)">⬆ ещё на уровень</button>`}
+      <button class="diffbtn" data-diffa="${esc(p.a)}" data-diffb="${esc(p.b)}" title="Показать различия по папкам и файлам">⇄ diff</button>
       <button class="openbtn" data-open="${esc(p.a)}" title="Открыть папку A в проводнике">📁 A</button>
       <button class="openbtn" data-open="${esc(p.b)}" title="Открыть папку B в проводнике">📁 B</button>
     </div>
@@ -434,6 +497,119 @@ document.addEventListener('click', e => {
   expandPair(b.dataset.upa, b.dataset.upb);
 }, true);
 
+// ---------- diff папок ----------
+function openDiffModal() {
+  $('#diffModal').classList.add('open');
+  $('#diffBody').scrollTop = 0;
+}
+function closeDiffModal() { $('#diffModal').classList.remove('open'); }
+$('#btnDiffClose').onclick = closeDiffModal;
+$('#diffModal').addEventListener('click', e => {
+  if (e.target === $('#diffModal')) closeDiffModal();
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && $('#diffModal').classList.contains('open')) closeDiffModal();
+});
+
+function diffFolderItems(items) {
+  if (!items || !items.length) return '<div class="diff-empty">—</div>';
+  return '<div class="diff-list">' + items.map(it =>
+    `<div class="diff-item" title="${esc(it.path)}">${esc(it.rel || it.path)}</div>`
+  ).join('') + '</div>';
+}
+
+function diffFiles(items) {
+  if (!items || !items.length) return '<div class="diff-empty">—</div>';
+  return '<div class="diff-list">' + items.map(f =>
+    `<div class="diff-item" title="${esc(f.name)}">${esc(f.name)} <span class="diff-size">· ${fmtBytes(f.size)}</span></div>`
+  ).join('') + '</div>';
+}
+
+function renderDiff(d) {
+  const body = $('#diffBody');
+  $('#diffSubtitle').textContent = `${d.a} ↔ ${d.b}`;
+
+  // Папки нет с одной стороны — файлы не сравниваем и в подпапки не проваливаемся.
+  if (!d.exists_a || !d.exists_b) {
+    const missing = [];
+    if (!d.exists_a) missing.push('A — ' + d.a);
+    if (!d.exists_b) missing.push('B — ' + d.b);
+    body.innerHTML = `<div class="diff-missing">Нет папки: ${missing.map(esc).join(' · ')}</div>
+      <div class="hint">Папки нет в кэше скана с одной стороны, поэтому diff по файлам не строится.</div>`;
+    return;
+  }
+
+  const ft = d.folder_totals || {};
+  const fr = d.file_totals || {};
+  let html = `<div class="diff-summary">
+    Папки: только в A — <b>${ft.only_a || 0}</b>, только в B — <b>${ft.only_b || 0}</b>, общих — <b>${ft.common || 0}</b>.
+    Файлы в общих папках: только в A — <b>${fr.only_a || 0}</b>, только в B — <b>${fr.only_b || 0}</b>.
+  </div>`;
+
+  html += `<div class="diff-section"><div class="diff-title">Различия по папкам</div>`;
+  if ((ft.only_a || 0) || (ft.only_b || 0)) {
+    html += `<div class="diff-cols">
+      <div class="diff-col"><div class="diff-col-head">Только в A</div>${diffFolderItems(d.only_in_a)}</div>
+      <div class="diff-col"><div class="diff-col-head">Только в B</div>${diffFolderItems(d.only_in_b)}</div>
+    </div>
+    <div class="hint">Отсутствующая папка показана без содержимого — файлы внутри неё не сравниваются.</div>`;
+  } else {
+    html += '<div class="diff-empty">Набор подпапок совпадает.</div>';
+  }
+  if (d.folder_truncated) html += '<div class="hint">… список папок сокращён</div>';
+  html += '</div>';
+
+  html += `<div class="diff-section">
+    <div class="diff-title">Различия по файлам (только в папках, которые есть с обеих сторон)</div>`;
+  if (!d.file_diffs || !d.file_diffs.length) {
+    html += '<div class="diff-empty">Файлы в общих папках совпадают.</div>';
+  } else {
+    d.file_diffs.forEach(fd => {
+      html += `<div class="diff-folder">
+        <div class="diff-folder-head">${esc(fd.rel || '— (сама папка)')}</div>
+        <div class="diff-cols">
+          <div class="diff-col"><div class="diff-col-head">Только в A · ${fd.count_a}</div>${diffFiles(fd.only_in_a)}</div>
+          <div class="diff-col"><div class="diff-col-head">Только в B · ${fd.count_b}</div>${diffFiles(fd.only_in_b)}</div>
+        </div>
+      </div>`;
+    });
+    if (d.file_truncated) html += '<div class="hint">… список папок с различиями сокращён</div>';
+  }
+  html += '</div>';
+
+  if (d.missing && d.missing.length) {
+    html += `<div class="hint" style="color:var(--warn)">⚠ Нет на диске: ${d.missing.map(esc).join(' · ')}. Показаны данные кэша скана.</div>`;
+  }
+
+  body.innerHTML = html;
+}
+
+async function showDiff(a, b) {
+  const body = $('#diffBody');
+  $('#diffSubtitle').textContent = `${a} ↔ ${b}`;
+  body.innerHTML = '<div class="hint">Считаю diff…</div>';
+  openDiffModal();
+  const r = await fetch('/api/folders/diff', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ a, b }),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    body.innerHTML = `<div class="err">${esc(data.detail || 'Ошибка diff: HTTP ' + r.status)}</div>`;
+    return;
+  }
+  renderDiff(data);
+}
+
+document.addEventListener('click', e => {
+  const b = e.target.closest('.diffbtn');
+  if (!b) return;
+  e.stopPropagation(); // не разворачиваем пару
+  e.preventDefault();
+  showDiff(b.dataset.diffa, b.dataset.diffb);
+}, true);
+
 // ---------- открытие папок A/B в проводнике ----------
 document.addEventListener('click', e => {
   const b = e.target.closest('.openbtn');
@@ -468,6 +644,96 @@ $('#btnExportFolders').onclick = async () => {
   const r = await fetch('/api/export/folders?' + foldParams());
   const blob = await r.blob();
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'similar_folders.csv'; a.click();
+};
+
+// ---------- корзина папок ----------
+let dupGroupsData = null;
+
+async function saveTrash() {
+  const r = await fetch('/api/trash', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ trash: $('#trashPath').value })
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) return alert(d.detail || 'Не удалось сохранить папку корзины');
+  $('#trashPath').value = d.trash;
+}
+
+async function loadDupFolders() {
+  const r = await fetch('/api/dup-folders?min_files=' + (+$('#dupMinFiles').value || 1));
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    $('#dupFoldersList').innerHTML = '<div class="card">' + esc(d.detail || 'Ошибка загрузки списка') + '</div>';
+    return;
+  }
+  dupGroupsData = d;
+  if (d.trash) $('#trashPath').value = d.trash;
+  renderDupFolders();
+}
+
+function renderDupFolders() {
+  const d = dupGroupsData;
+  const list = $('#dupFoldersList');
+  const totalDups = d.groups.reduce((s, g) => s + g.dups.length, 0);
+  $('#dupSumCard').style.display = d.groups.length ? '' : 'none';
+  $('#dupSummary').innerHTML = `Групп дублей: <b>${d.groups.length}</b> · папок-дубликатов: <b>${totalDups}</b>` +
+    (d.trash ? ` · корзина: <b>${esc(d.trash)}</b>` : '');
+  list.innerHTML = '';
+  if (!d.groups.length) {
+    list.innerHTML = '<div class="card">Полных дублей папок не найдено (имя + рекурсивное содержимое на 100%).</div>';
+    return;
+  }
+  d.groups.forEach((g, gi) => {
+    const el = document.createElement('div');
+    el.className = 'group open';
+    const rows = g.dups.map((p, di) =>
+      `<tr><td><input type="checkbox" class="dupck" data-g="${gi}" data-d="${di}" checked></td><td class="path">${esc(p)}</td></tr>`
+    ).join('');
+    el.innerHTML = `
+      <div class="group-head">
+        <span class="badge">${g.count} файлов</span>
+        <span class="badge warn">копий ×${g.dups.length + 1}</span>
+        <span class="path" style="flex:1;min-width:200px;">${esc(g.keep)}</span>
+      </div>
+      <table class="files">
+        <tr><th></th><th>Путь (галочка = перенести в корзину)</th></tr>
+        <tr><td></td><td class="path">✅ оставить — самый короткий путь: ${esc(g.keep)}</td></tr>
+        ${rows}
+      </table>`;
+    list.appendChild(el);
+  });
+}
+
+$('#btnTrashSave').onclick = saveTrash;
+$('#btnDupFolders').onclick = loadDupFolders;
+
+$('#btnMoveDups').onclick = async () => {
+  const paths = [];
+  document.querySelectorAll('#dupFoldersList .dupck:checked').forEach(cb => {
+    paths.push(dupGroupsData.groups[+cb.dataset.g].dups[+cb.dataset.d]);
+  });
+  if (!paths.length) return alert('Не отмечено ни одной папки');
+  if (!confirm(`Переместить папок в корзину: ${paths.length}\nКорзина: ${dupGroupsData.trash}\n\nФайлы НЕ удаляются — только перемещаются.\nПродолжить?`)) return;
+  const btn = $('#btnMoveDups');
+  btn.disabled = true;
+  try {
+    const r = await fetch('/api/dup-folders/move', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) return alert(d.detail || 'Ошибка переноса: HTTP ' + r.status);
+    let msg = `Перенесено в корзину: ${d.moved.length}`;
+    d.moved.slice(0, 10).forEach(m => { msg += `\n${m.from}\n   → ${m.to}`; });
+    if (d.moved.length > 10) msg += `\n… и ещё ${d.moved.length - 10}`;
+    if (d.errors.length) {
+      msg += `\n\nОшибок: ${d.errors.length}\n` + d.errors.slice(0, 10).map(e => e.path + ': ' + e.error).join('\n');
+    }
+    alert(msg);
+    loadDupFolders();
+  } finally {
+    btn.disabled = false;
+  }
 };
 
 loadConfig(); pollStatus();

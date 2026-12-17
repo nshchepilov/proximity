@@ -1,17 +1,20 @@
 import os
 import json
+import sys
 import time
+import shutil
 import hashlib
 import sqlite3
 import threading
 import mimetypes
+from bisect import bisect_left
 from pathlib import Path
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 import uvicorn
 
@@ -41,10 +44,29 @@ def _load_dotenv():
 _load_dotenv()
 
 DEFAULT_ROOT = os.environ.get("PHOTO_ROOT") or os.path.expanduser("~/Pictures")
+APP_VERSION = "0.3"       # версия приложения: GUI, /api/status, тег git v0.3
 CHUNK = 8 * 1024 * 1024
+HASH_RETRIES = 5          # попыток прочитать файл для хеширования
+HASH_RETRY_DELAY = 5.0    # пауза между попытками, секунд
 MAX_PAIRS_STORED = 5000
 
-app = FastAPI(title="proximity")
+app = FastAPI(title="proximity", version=APP_VERSION)
+
+
+@app.middleware("http")
+async def _localhost_only(request, call_next):
+    """Сервер слушает только 127.0.0.1, но при DNS-rebinding чужой домен
+    может резолвиться на localhost и браузер отправит запросы как «свой».
+    Разрешаем только локальные Host-заголовки."""
+    host = (request.headers.get("host") or "").strip().lower()
+    if host.startswith("["):  # IPv6-литерал вида [::1]:8765
+        host = host.split("]", 1)[0].lstrip("[")
+    else:
+        host = host.split(":", 1)[0]
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return JSONResponse({"detail": "Недопустимый заголовок Host"}, status_code=400)
+    return await call_next(request)
+
 
 _state_lock = threading.Lock()
 _state = {
@@ -54,6 +76,7 @@ _state = {
     "file_count": 0,
     "folder_count": 0,
     "last_scan": None,
+    "hash_errors": 0,
 }
 
 
@@ -109,6 +132,10 @@ def init_db():
                 PRIMARY KEY(a, b, scan_id, threshold, min_common)
             );
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS dup_groups(
+                scan_id INTEGER, keep TEXT, dups_json TEXT, count INTEGER, name TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_dup_groups_scan ON dup_groups(scan_id);
             """
         )
         conn.commit()
@@ -330,8 +357,24 @@ def _sha256_file(path):
     return h.hexdigest()
 
 
+def _sha256_file_retry(path):
+    """Читает файл и считает SHA-256 с повторами: файл может быть временно
+    заблокирован другим процессом. После исчерпания повторов бросает последний OSError."""
+    last_err = None
+    for attempt in range(HASH_RETRIES):
+        try:
+            return _sha256_file(path)
+        except OSError as e:
+            last_err = e
+            if attempt < HASH_RETRIES - 1:
+                time.sleep(HASH_RETRY_DELAY)
+    raise last_err
+
+
 def run_scan():
     scan_id = int(time.time() * 1000)
+    with _state_lock:
+        _state["hash_errors"] = 0
     try:
         root = get_root()
         if not os.path.isdir(root):
@@ -340,9 +383,17 @@ def run_scan():
 
         # ---- phase 1: walk -------------------------------------------------
         set_state("scan", 0.0, "Обход файловой системы...")
+        # Корзину не сканируем, даже если она лежит внутри корня.
+        trash_now = get_trash()
+        trash_nc = os.path.normcase(os.path.abspath(trash_now)) if trash_now else ""
         files = []
         folders = {}
-        for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            if trash_nc:
+                dirnames[:] = [
+                    d for d in dirnames
+                    if os.path.normcase(os.path.join(dirpath, d)) != trash_nc
+                ]
             parent = os.path.dirname(dirpath) if os.path.normcase(os.path.abspath(dirpath)) != root else None
             folders[dirpath] = parent
             for fn in filenames:
@@ -386,25 +437,35 @@ def run_scan():
 
         total = len(rows)
         done = 0
+        failed = []
         if total:
             set_state("hash", 0.0, f"Хеширование {total:,} файлов...")
             with ThreadPoolExecutor(max_workers=8) as ex:
-                futs = {ex.submit(_sha256_file, r["path"]): r["id"] for r in rows}
+                futs = {ex.submit(_sha256_file_retry, r["path"]): r for r in rows}
                 for fut in as_completed(futs):
-                    fid = futs[fut]
+                    r = futs[fut]
                     try:
                         h = fut.result()
-                    except OSError:
-                        continue
-                    c = db_connect()
-                    try:
-                        c.execute("UPDATE files SET hash=? WHERE id=?", (h, fid))
-                        c.commit()
-                    finally:
-                        c.close()
+                    except OSError as e:
+                        failed.append(r["path"])
+                        print(
+                            f"[hash] файл не прочитан после {HASH_RETRIES} попыток: "
+                            f"{r['path']}: {e}",
+                            file=sys.stderr,
+                        )
+                    else:
+                        c = db_connect()
+                        try:
+                            c.execute("UPDATE files SET hash=? WHERE id=?", (h, r["id"]))
+                            c.commit()
+                        finally:
+                            c.close()
                     done += 1
                     if done % 25 == 0 or done == total:
                         set_state("hash", round(done / total, 4), f"Хеширование: {done:,}/{total:,}")
+            if failed:
+                with _state_lock:
+                    _state["hash_errors"] = len(failed)
 
         # ---- phase 3: folder composition ------------------------------------
         rebuild_folder_composition(scan_id)
@@ -413,7 +474,14 @@ def run_scan():
             _state["file_count"] = len(files)
             _state["folder_count"] = len(folders)
             _state["last_scan"] = int(time.time())
-        set_state("done", 1.0, "Готово")
+        if failed:
+            set_state(
+                "done", 1.0,
+                f"Готово — предупреждение: {len(failed)} файл(ов) не прочитан(ы) для хеша "
+                f"(папки с ними исключены из дублей); детали в консоли сервера",
+            )
+        else:
+            set_state("done", 1.0, "Готово")
 
     except Exception as e:  # noqa: BLE001
         set_state("error", None, f"Ошибка скана: {e}")
@@ -437,6 +505,7 @@ def api_status():
         conn.close()
     st["root"] = get_root()
     st["scan_required"] = st["db_file_count"] == 0
+    st["version"] = APP_VERSION
     return st
 
 
@@ -537,7 +606,7 @@ def _dup_totals(mode, min_size, ext, q):
 
 
 @app.get("/api/duplicates")
-def api_duplicates(mode="hash", min_size=0, ext="", q="", limit=200):
+def api_duplicates(mode: str = "hash", min_size: int = 0, ext: str = "", q: str = "", limit: int = 200):
     if mode not in ("hash", "meta"):
         raise HTTPException(400, "mode должен быть hash или meta")
     groups = _dup_groups(mode, min_size, ext, q, int(limit))
@@ -648,8 +717,17 @@ class ExpandModel(BaseModel):
     min_common: int = 1
 
 
+class DiffModel(BaseModel):
+    a: str
+    b: str
+
+
 MAX_EXPAND_GROUPS = 500
 MAX_EXPAND_CHIPS = 200
+
+MAX_DIFF_FOLDERS = 500
+MAX_DIFF_FILE_FOLDERS = 300
+MAX_DIFF_FILES_PER_FOLDER = 200
 
 
 def _inside_root(p, root):
@@ -874,6 +952,149 @@ def api_folders_expand(m: ExpandModel):
     return result
 
 
+def _tree_relative_folders(root, folder_paths):
+    """Собирает подпапки дерева: {относительный путь: абсолютный путь}."""
+    root = os.path.abspath(root)
+    root_nc = os.path.normcase(root)
+    prefix = root_nc if root_nc.endswith(os.sep) else root_nc + os.sep
+    rels = {}
+    for p in folder_paths:
+        pn = os.path.normcase(p)
+        if pn == root_nc:
+            rels[""] = p
+        elif pn.startswith(prefix):
+            rels[os.path.relpath(p, root)] = p
+    return rels
+
+
+def _direct_files_by_rel(file_rows, rels):
+    """Файлы, лежащие непосредственно в папках дерева: {относ. путь: {sig: файл}}."""
+    rel_by_norm = {os.path.normcase(p): rel for rel, p in rels.items()}
+    out = defaultdict(dict)
+    for r in file_rows:
+        rel = rel_by_norm.get(os.path.normcase(os.path.dirname(r["path"])))
+        if rel is None:
+            continue
+        sig = r["name"].lower() + "|" + str(r["size"])
+        out[rel][sig] = {"name": r["name"], "size": r["size"]}
+    return out
+
+
+def _top_most_rel(rels):
+    """Оставляет только самые верхние отсутствующие папки.
+
+    Если целой папки нет с одной стороны, её подпапки отдельно не
+    перечисляются — достаточно показать саму отсутствующую папку.
+    """
+    return sorted(
+        (r for r in rels if not os.path.dirname(r) or os.path.dirname(r) not in rels),
+        key=str.lower,
+    )
+
+
+def _folder_diff(a, b, scan_id):
+    """Diff двух папок по данным скана.
+
+    - сравниваются наборы подпапок (по относительным путям);
+    - файлы сравниваются только в папках, которые есть с обеих сторон;
+    - для папки, отсутствующей на одной стороне, возвращается только путь,
+      без содержимого.
+    """
+    a = os.path.abspath(a)
+    b = os.path.abspath(b)
+    conn = db_connect()
+    try:
+        folder_paths = [
+            r["path"] for r in conn.execute("SELECT path FROM folders WHERE scan_id=?", (scan_id,))
+        ]
+        file_rows = conn.execute(
+            "SELECT path, name, size FROM files WHERE scan_id=?", (scan_id,)
+        ).fetchall()
+    finally:
+        conn.close()
+
+    rels_a = _tree_relative_folders(a, folder_paths)
+    rels_b = _tree_relative_folders(b, folder_paths)
+    result = {"a": a, "b": b, "exists_a": "" in rels_a, "exists_b": "" in rels_b}
+    if not (result["exists_a"] and result["exists_b"]):
+        return result
+
+    common = set(rels_a) & set(rels_b)
+    only_a = _top_most_rel(set(rels_a) - set(rels_b))
+    only_b = _top_most_rel(set(rels_b) - set(rels_a))
+
+    files_a = _direct_files_by_rel(file_rows, rels_a)
+    files_b = _direct_files_by_rel(file_rows, rels_b)
+
+    file_diffs = []
+    diff_folder_total = 0
+    total_only_a = total_only_b = 0
+    for rel in sorted(common, key=str.lower):
+        sa = files_a.get(rel, {})
+        sb = files_b.get(rel, {})
+        oa = [sa[s] for s in sorted(set(sa) - set(sb), key=str.lower)]
+        ob = [sb[s] for s in sorted(set(sb) - set(sa), key=str.lower)]
+        if not oa and not ob:
+            continue
+        diff_folder_total += 1
+        total_only_a += len(oa)
+        total_only_b += len(ob)
+        if len(file_diffs) < MAX_DIFF_FILE_FOLDERS:
+            file_diffs.append(
+                {
+                    "rel": rel,
+                    "path_a": rels_a[rel],
+                    "path_b": rels_b[rel],
+                    "only_in_a": oa[:MAX_DIFF_FILES_PER_FOLDER],
+                    "only_in_b": ob[:MAX_DIFF_FILES_PER_FOLDER],
+                    "count_a": len(oa),
+                    "count_b": len(ob),
+                }
+            )
+
+    result.update(
+        {
+            "folder_totals": {
+                "only_a": len(only_a),
+                "only_b": len(only_b),
+                "common": len(common),
+            },
+            "only_in_a": [{"rel": r, "path": rels_a[r]} for r in only_a[:MAX_DIFF_FOLDERS]],
+            "only_in_b": [{"rel": r, "path": rels_b[r]} for r in only_b[:MAX_DIFF_FOLDERS]],
+            "folder_truncated": len(only_a) > MAX_DIFF_FOLDERS
+            or len(only_b) > MAX_DIFF_FOLDERS,
+            "file_totals": {
+                "only_a": total_only_a,
+                "only_b": total_only_b,
+                "folders": diff_folder_total,
+            },
+            "file_diffs": file_diffs,
+            "file_truncated": diff_folder_total > MAX_DIFF_FILE_FOLDERS,
+        }
+    )
+    missing = [p for p in (a, b) if not os.path.isdir(p)]
+    if missing:
+        result["missing"] = missing
+    return result
+
+
+@app.post("/api/folders/diff")
+def api_folders_diff(m: DiffModel):
+    """Diff двух папок по кэшу последнего скана (список папок и файлов).
+
+    Файлы внутри папки, которой нет с одной стороны, не сравниваются:
+    в выдаче остаётся только сама отсутствующая папка.
+    """
+    sid = latest_scan_id()
+    if not sid:
+        raise HTTPException(400, "Нет данных скана — сначала запустите скан")
+    root = get_root()
+    for p, label in ((m.a, "A"), (m.b, "B")):
+        if not _inside_root(p, root):
+            raise HTTPException(400, f"Папка {label} вне корня сканирования")
+    return _folder_diff(m.a, m.b, sid)
+
+
 @app.get("/api/file/{fid}/raw")
 def api_file_raw(fid: int):
     conn = db_connect()
@@ -887,6 +1108,315 @@ def api_file_raw(fid: int):
         raise HTTPException(404, "Файл не найден")
     media = mimetypes.guess_type(row["name"])[0] or "application/octet-stream"
     return FileResponse(row["path"], media_type=media, filename=row["name"])
+
+
+# ---------------------------------------------------------------- корзина папок
+
+MAX_DUP_GROUPS = 1000
+TRASH_DEFAULT = os.environ.get("TRASH_ROOT") or ""
+
+
+def get_trash():
+    """Папка «корзины» для перемещения папок-дублей."""
+    return _get_meta("trash", TRASH_DEFAULT) or ""
+
+
+class TrashModel(BaseModel):
+    trash: str
+
+
+@app.get("/api/trash")
+def api_trash_get():
+    return {"trash": get_trash()}
+
+
+@app.post("/api/trash")
+def api_trash_set(m: TrashModel):
+    t = os.path.abspath(os.path.expandvars(m.trash.strip()))
+    if not t:
+        raise HTTPException(400, "Путь к корзине не задан")
+    try:
+        os.makedirs(t, exist_ok=True)
+    except OSError as e:  # noqa: TRY004
+        raise HTTPException(400, f"Не удалось создать папку корзины: {e}") from e
+    _set_meta("trash", t)
+    return {"trash": t}
+
+
+def _recursive_folder_sets(folders, rows, file_norm, size_count):
+    """Для каждой папки — подпись рекурсивного содержимого (со всеми подпапками).
+
+    Файл участвует в подписи как (относительный путь нижним регистром, размер,
+    хеш). ДВА правила строгого сравнения:
+    - если размер файла уникален во всём скане, хеш для него не считался и не
+      нужен: одинаковой копии такого файла в другой папке не существует,
+      поэтому размер безопасен как подпись;
+    - если размер встречается в скане чаще одного раза, а хеша нет (файл не
+      читнулся при скане даже с повторами), папка целиком исключается из
+      дублей — сравнивать её только по имени+размеру нельзя.
+    """
+    out = {}
+    for folder in folders:
+        pref = os.path.normcase(folder) + os.sep
+        i = bisect_left(file_norm, pref)
+        s = set()
+        base_len = len(folder) + 1
+        usable = True
+        while i < len(file_norm) and file_norm[i].startswith(pref):
+            r = rows[i]
+            rel = r["path"][base_len:].lower()
+            if r["hash"]:
+                sig = (rel, r["size"], r["hash"])
+            elif size_count.get(r["size"], 0) <= 1:
+                sig = (rel, r["size"], "size:" + str(r["size"]))
+            else:
+                usable = False  # нечитанный файл с неуникальным размером
+                break
+            s.add(sig)
+            i += 1
+        if usable and s:
+            out[folder] = s
+    return out
+
+
+def build_dup_groups(scan_id):
+    """Ищет папки с 100% совпадением имени и полностью идентичным рекурсивным
+    содержимым (строгое равенство наборов файлов). Результат — в таблице dup_groups.
+    """
+    conn = db_connect()
+    try:
+        folders = [r["path"] for r in conn.execute(
+            "SELECT path FROM folders WHERE scan_id=?", (scan_id,))]
+        rows = conn.execute(
+            "SELECT path, size, hash FROM files WHERE scan_id=?", (scan_id,)
+        ).fetchall()
+    finally:
+        conn.close()
+
+    # Корзину и сам корень скана дублями быть не может: если корзина попала
+    # в кэш (была задана уже после скана), её содержимое игнорируем; корень
+    # переносить нельзя ни при каком совпадении.
+    root_nc = os.path.normcase(get_root())
+    trash_now = get_trash()
+    trash_nc = os.path.normcase(os.path.abspath(trash_now)) if trash_now else ""
+
+    def _excluded(p):
+        pn = os.path.normcase(p)
+        if pn == root_nc:
+            return True
+        return bool(trash_nc) and (pn == trash_nc or pn.startswith(trash_nc + os.sep))
+
+    folders = [f for f in folders if not _excluded(f)]
+
+    by_name = defaultdict(list)
+    for f in folders:
+        by_name[os.path.basename(f).lower()].append(f)
+
+    order = sorted(range(len(rows)), key=lambda i: os.path.normcase(rows[i]["path"]))
+    rows = [rows[i] for i in order]
+    file_norm = [os.path.normcase(r["path"]) for r in rows]
+    size_count = Counter(r["size"] for r in rows)
+    sets = _recursive_folder_sets(folders, rows, file_norm, size_count)
+
+    group_rows = []
+    for name in sorted(by_name):
+        paths = [p for p in by_name[name] if p in sets]
+        if len(paths) < 2:
+            continue
+        by_set = defaultdict(list)
+        for p in paths:
+            by_set[frozenset(sets[p])].append(p)
+        for members in by_set.values():
+            if len(members) < 2:
+                continue
+            # хранить оставляем папку с самым коротким полным путём;
+            # при равной длине — по алфавиту
+            members.sort(key=lambda p: (len(p), p.lower()))
+            keep, dups = members[0], members[1:]
+            group_rows.append((
+                scan_id, keep, json.dumps(dups, ensure_ascii=False),
+                len(sets[keep]), name,
+            ))
+    # если групп больше лимита, сохраняем самые «жирные» (по числу файлов),
+    # а не первые по алфавиту
+    group_rows.sort(key=lambda r: (-r[3], r[1].lower()))
+    group_rows = group_rows[:MAX_DUP_GROUPS]
+
+    conn = db_connect()
+    try:
+        conn.execute("BEGIN")
+        conn.execute("DELETE FROM dup_groups")  # группы старых сканов не нужны
+        conn.executemany(
+            "INSERT INTO dup_groups(scan_id,keep,dups_json,count,name) VALUES(?,?,?,?,?)",
+            group_rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    # маркер: для этого скана группы уже построены (даже если их ноль) —
+    # иначе список с нулём дублей пересчитывался бы на каждом запросе
+    _set_meta("dup_built", scan_id)
+    return len(group_rows)
+
+
+def _ancestor_is_dup(path, dup_norm):
+    """True, если строгий предок папки тоже помечен на перенос —
+    тогда переносить её отдельно не нужно: она уедет вместе с предком."""
+    cur = os.path.dirname(os.path.normcase(path))
+    while cur:
+        if cur in dup_norm:
+            return True
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return False
+
+
+def _dup_groups_view(scan_id, min_files, limit):
+    conn = db_connect()
+    try:
+        rows = conn.execute(
+            "SELECT keep, dups_json, count FROM dup_groups "
+            "WHERE scan_id=? AND count>=? ORDER BY count DESC, keep LIMIT ?",
+            (scan_id, min_files, MAX_DUP_GROUPS),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    groups = [
+        {"keep": r["keep"], "dups": json.loads(r["dups_json"]), "count": r["count"]}
+        for r in rows
+    ]
+    # убираем вложенные уровни: если предок тоже переносится,
+    # папки внутри уедут вместе с ним — отдельно их удалять не надо
+    dup_norm = {os.path.normcase(d) for g in groups for d in g["dups"]}
+    result = []
+    for g in groups:
+        if _ancestor_is_dup(g["keep"], dup_norm):
+            continue
+        dups = [d for d in g["dups"] if not _ancestor_is_dup(d, dup_norm)]
+        if dups:
+            result.append({**g, "dups": dups})
+        if len(result) >= limit:
+            break
+    return result
+
+
+@app.get("/api/dup-folders")
+def api_dup_folders(min_files: int = 1, limit: int = 300):
+    sid = latest_scan_id()
+    if not sid:
+        raise HTTPException(400, "Нет данных скана — сначала запустите скан")
+    if _get_meta("dup_built") != str(sid):
+        # строить по halfway-данным нельзя: дождёмся конца скана
+        if get_state()["phase"] in ("scan", "hash", "folders"):
+            raise HTTPException(409, "Идёт сканирование — список дублей папок будет готов по его завершении")
+        build_dup_groups(sid)
+    groups = _dup_groups_view(sid, max(1, min_files), max(1, min(limit, MAX_DUP_GROUPS)))
+    return {"trash": get_trash(), "groups": groups}
+
+
+class MoveDupsModel(BaseModel):
+    paths: list
+
+
+@app.post("/api/dup-folders/move")
+def api_dup_folders_move(m: MoveDupsModel):
+    """Переносит выбранные папки-дубли в корзину (это ЕДИНСТВЕННАЯ write-операция
+    приложения: файлы с диска не удаляются, а перемещаются).
+
+    Имена в корзине: del_00_имя, del_01_имя… (номер по порядку; при коллизии
+    существующего имени — следующий свободный номер). Если переносится больше
+    одной папки за раз, создаётся подпапка корзины с префиксом grp_del_.
+    """
+    sid = latest_scan_id()
+    if not sid:
+        raise HTTPException(400, "Нет данных скана — сначала запустите скан")
+    if get_state()["phase"] in ("scan", "hash", "folders"):
+        raise HTTPException(409, "Сейчас идёт сканирование — дождитесь его завершения")
+    trash = get_trash()
+    if not trash:
+        raise HTTPException(400, "Папка корзины не задана — укажите её на вкладке «Корзина папок»")
+    try:
+        os.makedirs(trash, exist_ok=True)
+    except OSError as e:  # noqa: TRY004
+        raise HTTPException(400, f"Не удалось создать папку корзины: {e}") from e
+
+    conn = db_connect()
+    try:
+        allowed = set()
+        for r in conn.execute("SELECT dups_json FROM dup_groups WHERE scan_id=?", (sid,)):
+            allowed.update(json.loads(r["dups_json"]))
+    finally:
+        conn.close()
+    allowed_norm = {os.path.normcase(p) for p in allowed}
+
+    root = get_root()
+    root_nc = os.path.normcase(root)
+    targets = []
+    for p in m.paths:
+        p = os.path.abspath(os.path.expandvars(str(p).strip()))
+        if os.path.normcase(p) == root_nc:
+            raise HTTPException(400, "Нельзя переносить корневую папку сканирования")
+        if not _inside_root(p, root):
+            raise HTTPException(400, f"Папка вне корня сканирования: {p}")
+        if os.path.normcase(p) not in allowed_norm:
+            raise HTTPException(400, f"Папка не в списке дублей текущего скана: {p}")
+        if not os.path.isdir(p):
+            raise HTTPException(400, f"Папки больше нет на диске: {p}")
+        targets.append(p)
+    if not targets:
+        raise HTTPException(400, "Не выбрано ни одной папки")
+
+    dest_root = trash
+    if len(targets) > 1:
+        grp = os.path.join(trash, "grp_del_" + time.strftime("%Y%m%d_%H%M%S"))
+        os.makedirs(grp, exist_ok=True)
+        dest_root = grp
+
+    moved, errors = [], []
+    for i, src in enumerate(targets):
+        base = os.path.basename(src)
+        # защита от абсурдной конфигурации: корзина внутри переносимой папки
+        if os.path.normcase(dest_root).startswith(os.path.normcase(src) + os.sep):
+            errors.append({"path": src, "error": "Папка корзины лежит внутри переносимой папки"})
+            continue
+        dst = None
+        n = i
+        while n <= 999:
+            cand = os.path.join(dest_root, f"del_{n:02d}_{base}")
+            if not os.path.exists(cand):
+                dst = cand
+                break
+            n += 1
+        if dst is None:
+            errors.append({"path": src, "error": "Не удалось подобрать уникальное имя в корзине"})
+            continue
+        try:
+            shutil.move(src, dst)
+            moved.append({"from": src, "to": dst})
+        except (OSError, shutil.Error) as e:  # noqa: TRY004
+            errors.append({"path": src, "error": str(e)})
+
+    if not moved and dest_root != trash:
+        # вся пачка упала — не оставляем пустую временную подпапку в корзине
+        try:
+            os.rmdir(dest_root)
+        except OSError:
+            pass
+
+    if moved:
+        _purge_paths_from_cache([x["from"] for x in moved], sid)
+        conn = db_connect()
+        try:
+            conn.execute("DELETE FROM dup_groups WHERE scan_id=?", (sid,))
+            conn.commit()
+        finally:
+            conn.close()
+        # список устарел — при следующем запросе группы перестроятся по свежему кэшу
+        _set_meta("dup_built", "")
+    return {"moved": moved, "errors": errors, "trash": trash}
 
 
 @app.get("/")
