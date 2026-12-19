@@ -41,14 +41,47 @@ def _load_dotenv():
             os.environ[key] = value
 
 
+def _open_log():
+    """Открывает proximity.log на дозапись с ротацией: если файл вырос сверх
+    LOG_MAX_BYTES, старый становится proximity.log.1 (один бэкап), начинается
+    новый. При сбое ротации просто дописываем в существующий файл."""
+    try:
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size >= LOG_MAX_BYTES:
+            backup = LOG_PATH.with_name(LOG_PATH.name + ".1")
+            backup.unlink(missing_ok=True)
+            LOG_PATH.replace(backup)
+    except OSError:
+        pass
+    return open(LOG_PATH, "a", encoding="utf-8")
+
+
+# При запуске через pythonw (без консоли) stdout/stderr равны None — весь
+# вывод приложения направляем в лог-файл, иначе print() падает.
+if sys.stdout is None or sys.stderr is None:
+    _log_fh = _open_log()
+    if sys.stdout is None:
+        sys.stdout = _log_fh
+    if sys.stderr is None:
+        sys.stderr = _log_fh
+
+
 _load_dotenv()
 
 DEFAULT_ROOT = os.environ.get("PHOTO_ROOT") or os.path.expanduser("~/Pictures")
-APP_VERSION = "0.3"       # версия приложения: GUI, /api/status, тег git v0.3
+APP_VERSION = "0.4"       # версия приложения: GUI, /api/status, тег git v0.4
 CHUNK = 8 * 1024 * 1024
 HASH_RETRIES = 5          # попыток прочитать файл для хеширования
 HASH_RETRY_DELAY = 5.0    # пауза между попытками, секунд
+HASH_BATCH = 500          # размер пачки записи хешей в БД (один commit на пачку)
 MAX_PAIRS_STORED = 5000
+ALIVE_TIMEOUT = 90        # секунд без «пульса» браузера — сервер гаснет
+ALIVE_CHECK = 15          # период проверки watchdog'а и пауза двойной проверки
+
+# Лог-файл: при запуске через pythonw (без консоли) весь вывод приложения
+# пишется сюда. Ротация: когда файл растёт сверх LOG_MAX_BYTES, он становится
+# proximity.log.1 (единственный бэкап) и начинается новый.
+LOG_PATH = BASE_DIR / "proximity.log"
+LOG_MAX_BYTES = 1024 * 1024   # 1 МБ на файл
 
 app = FastAPI(title="proximity", version=APP_VERSION)
 
@@ -77,6 +110,7 @@ _state = {
     "folder_count": 0,
     "last_scan": None,
     "hash_errors": 0,
+    "last_alive": time.time(),  # пульс браузера: сбрасывает POST /api/alive
 }
 
 
@@ -136,6 +170,12 @@ def init_db():
                 scan_id INTEGER, keep TEXT, dups_json TEXT, count INTEGER, name TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_dup_groups_scan ON dup_groups(scan_id);
+            CREATE TABLE IF NOT EXISTS hash_cache(
+                path TEXT PRIMARY KEY,
+                size INTEGER NOT NULL,
+                mtime INTEGER NOT NULL,
+                hash TEXT NOT NULL
+            );
             """
         )
         conn.commit()
@@ -428,10 +468,16 @@ def run_scan():
         conn = db_connect()
         try:
             rows = conn.execute(
-                """SELECT id, path FROM files WHERE scan_id=? AND size IN (
+                """SELECT id, path, size, mtime FROM files WHERE scan_id=? AND size IN (
                        SELECT size FROM files WHERE scan_id=? GROUP BY size HAVING COUNT(*) > 1)""",
                 (scan_id, scan_id),
             ).fetchall()
+            # Кэш хешей между сканами: если путь+размер+mtime файла не менялись,
+            # его хеш переиспользуется — файл не нужно перечитывать с диска.
+            cached = {
+                r["path"]: (r["size"], r["mtime"], r["hash"])
+                for r in conn.execute("SELECT path, size, mtime, hash FROM hash_cache")
+            }
         finally:
             conn.close()
 
@@ -439,30 +485,77 @@ def run_scan():
         done = 0
         failed = []
         if total:
-            set_state("hash", 0.0, f"Хеширование {total:,} файлов...")
-            with ThreadPoolExecutor(max_workers=8) as ex:
-                futs = {ex.submit(_sha256_file_retry, r["path"]): r for r in rows}
-                for fut in as_completed(futs):
-                    r = futs[fut]
-                    try:
-                        h = fut.result()
-                    except OSError as e:
-                        failed.append(r["path"])
-                        print(
-                            f"[hash] файл не прочитан после {HASH_RETRIES} попыток: "
-                            f"{r['path']}: {e}",
-                            file=sys.stderr,
-                        )
-                    else:
-                        c = db_connect()
+            reused, to_hash = [], []
+            for r in rows:
+                c = cached.get(r["path"])
+                if c and c[0] == r["size"] and c[1] == r["mtime"] and c[2]:
+                    reused.append((c[2], r["id"]))  # (hash, id) — как в UPDATE ниже
+                else:
+                    to_hash.append(r)
+            done = len(reused)  # переиспользованные хеши уже «готовы»
+            set_state(
+                "hash", round(done / total, 4),
+                f"Хеширование {len(to_hash):,} файлов (из кэша: {done:,})...",
+            )
+
+            # Пакетная запись результатов: одно соединение и один commit на пачку
+            # вместо «соединение+commit на каждый файл» — экономит десятки минут
+            # на больших сканах
+            hconn = db_connect()
+            try:
+                if reused:
+                    hconn.executemany("UPDATE files SET hash=? WHERE id=?", reused)
+                    hconn.commit()
+
+                def flush(batch_rows):
+                    """Пишет пачку (id, hash, path, size, mtime) в files и hash_cache."""
+                    if not batch_rows:
+                        return
+                    hconn.executemany(
+                        "UPDATE files SET hash=? WHERE id=?",
+                        [(b[1], b[0]) for b in batch_rows],
+                    )
+                    hconn.executemany(
+                        "INSERT OR REPLACE INTO hash_cache(path,size,mtime,hash) VALUES(?,?,?,?)",
+                        [(b[2], b[3], b[4], b[1]) for b in batch_rows],
+                    )
+                    hconn.commit()
+
+                batch = []
+                with ThreadPoolExecutor(max_workers=8) as ex:
+                    futs = {ex.submit(_sha256_file_retry, r["path"]): r for r in to_hash}
+                    for fut in as_completed(futs):
+                        r = futs[fut]
                         try:
-                            c.execute("UPDATE files SET hash=? WHERE id=?", (h, r["id"]))
-                            c.commit()
-                        finally:
-                            c.close()
-                    done += 1
-                    if done % 25 == 0 or done == total:
-                        set_state("hash", round(done / total, 4), f"Хеширование: {done:,}/{total:,}")
+                            h = fut.result()
+                        except OSError as e:
+                            failed.append(r["path"])
+                            print(
+                                f"[hash] файл не прочитан после {HASH_RETRIES} попыток: "
+                                f"{r['path']}: {e}",
+                                file=sys.stderr,
+                            )
+                        else:
+                            batch.append((r["id"], h, r["path"], r["size"], r["mtime"]))
+                            if len(batch) >= HASH_BATCH:
+                                flush(batch)
+                                batch = []
+                        done += 1
+                        if done % 25 == 0 or done == total:
+                            set_state(
+                                "hash", round(done / total, 4),
+                                f"Хеширование: {done:,}/{total:,} (из кэша: {len(reused):,})",
+                            )
+                flush(batch)
+                # чистим записи кэша о файлах, которых в скане больше нет
+                hconn.execute(
+                    "DELETE FROM hash_cache WHERE path NOT IN "
+                    "(SELECT path FROM files WHERE scan_id=?)",
+                    (scan_id,),
+                )
+                hconn.commit()
+            finally:
+                hconn.close()
             if failed:
                 with _state_lock:
                     _state["hash_errors"] = len(failed)
@@ -507,6 +600,16 @@ def api_status():
     st["scan_required"] = st["db_file_count"] == 0
     st["version"] = APP_VERSION
     return st
+
+
+@app.post("/api/alive")
+def api_alive():
+    """Пульс открытого браузера (фронтенд шлёт каждые 30 с). Сбрасывает таймер
+    автозавершения: если пульса нет дольше ALIVE_TIMEOUT секунд и скан не идёт,
+    watchdog гасит сервер."""
+    with _state_lock:
+        _state["last_alive"] = time.time()
+    return {"ok": True}
 
 
 @app.post("/api/scan")
@@ -1426,11 +1529,64 @@ def index():
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-# Ярлык запуска (run.bat) выставляет этот флаг: после старта сервера
-# автоматически открываем интерфейс в браузере по умолчанию.
-if os.environ.get("PROXIMITY_OPEN_BROWSER") == "1":
-    import webbrowser  # noqa: PLC0415 — нужен только при запуске ярлыком
+# ---------------------------------------------------------------- запуск
 
-    threading.Timer(1.5, lambda: webbrowser.open("http://127.0.0.1:8765")).start()
 
-uvicorn.run(app, host="127.0.0.1", port=8765)
+def _port_in_use(port: int = 8765) -> bool:
+    """Есть ли уже сервер на порту — чтобы не поднимать дубликат."""
+    import socket  # noqa: PLC0415 — нужен только при запуске
+
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def _alive_watchdog(server):
+    """Гасит сервер, если браузер давно не подаёт признаков жизни.
+
+    Фронтенд шлёт POST /api/alive каждые 30 секунд. Если пульса нет дольше
+    ALIVE_TIMEOUT секунд — перепроверяем ещё раз через ALIVE_CHECK секунд
+    (двойная проверка прикрывает фоновые вкладки и сон), и если в этот момент
+    скан не идёт, просим uvicorn завершиться. Скан не прерываем никогда."""
+    while True:
+        time.sleep(ALIVE_CHECK)
+        with _state_lock:
+            last = _state["last_alive"]
+        if time.time() - last < ALIVE_TIMEOUT:
+            continue
+        time.sleep(ALIVE_CHECK)  # двойная проверка
+        with _state_lock:
+            last = _state["last_alive"]
+        if time.time() - last < ALIVE_TIMEOUT:
+            continue
+        if get_state()["phase"] in ("scan", "hash", "folders"):
+            continue  # идёт скан — сервер не выходим
+        print(
+            f"Браузер не отвечает более {ALIVE_TIMEOUT} с — сервер завершает работу",
+            flush=True,
+        )
+        server.should_exit = True
+        return
+
+
+if __name__ == "__main__":
+    import webbrowser
+
+    if _port_in_use():
+        # сервер уже запущен — дубликат не поднимаем, просто открываем интерфейс
+        webbrowser.open("http://127.0.0.1:8765")
+    else:
+        # ярлык запуска (run.bat) выставляет этот флаг: после старта сервера
+        # автоматически открываем интерфейс в браузере по умолчанию
+        if os.environ.get("PROXIMITY_OPEN_BROWSER") == "1":
+            threading.Timer(1.5, lambda: webbrowser.open("http://127.0.0.1:8765")).start()
+        config = uvicorn.Config(app, host="127.0.0.1", port=8765, log_level="info")
+        server = uvicorn.Server(config)
+        threading.Thread(target=_alive_watchdog, args=(server,), daemon=True).start()
+        try:
+            server.run()
+        except OSError:
+            # порт успели занять между проверкой и стартом — открываем чужой сервер
+            webbrowser.open("http://127.0.0.1:8765")
