@@ -55,6 +55,12 @@
   .group-head:hover { background:#1c2330; }
   .gname { font-weight:600; color:var(--acc); white-space:nowrap; }
   .gparent { color:var(--dim); font-size:12px; word-break:break-all; }
+  .cmprow { display:flex; gap:10px; align-items:baseline; padding:5px 10px; border-top:1px solid var(--line); font-size:13px; cursor:pointer; flex-wrap:wrap; }
+  .cmprow:hover { background:#1c2330; }
+  .cmpok { color:var(--ok); } .cmpbad { color:var(--warn); } .cmpdim { color:var(--dim); } .cmpadd { color:var(--acc); }
+  .cmpfiles { padding:4px 12px 8px; border-top:1px dashed var(--line); font-size:12px; background:#141922; }
+  .cmpfile { display:flex; gap:10px; padding:2px 12px; word-break:break-all; }
+  .cand { color:var(--acc); }
   .badge { background:#243044; border-radius:5px; padding:2px 8px; font-size:12px; color:var(--dim); }
   .badge.warn { color:var(--warn); }
   table.files { width:100%; border-collapse:collapse; display:none; }
@@ -135,6 +141,7 @@
   <div class="tab active" data-tab="dups">Дубликаты файлов</div>
   <div class="tab" data-tab="folders">Схожие папки</div>
   <div class="tab" data-tab="trash">Корзина папок</div>
+  <div class="tab" data-tab="cmp">Сравнение папок</div>
 </div>
 
 <main>
@@ -218,6 +225,28 @@
 
     <div id="dupFoldersList"></div>
   </section>
+
+  <section id="tab-cmp" style="display:none;">
+    <div class="card controls">
+      <label class="ctl" style="flex:1;min-width:240px;">Папка A
+        <input type="text" id="cmpA" placeholder="полный путь к папке" style="flex:1;">
+      </label>
+      <button id="btnCheckA">Проверить A</button>
+      <label class="ctl" style="flex:1;min-width:240px;">Папка B
+        <input type="text" id="cmpB" placeholder="полный путь к папке" style="flex:1;">
+      </label>
+      <button id="btnCheckB">Проверить B</button>
+    </div>
+    <div class="card controls">
+      <button class="primary" id="btnCompare">Сравнить</button>
+      <label class="ctl"><input type="checkbox" id="cmpDiffOnly" checked> показывать только различающиеся подпапки</label>
+    </div>
+    <div class="hint">Сравнение по кэшу последнего скана. Файл <b>одинаков</b>, если совпали относительный путь, размер и SHA-256;
+      ⚠ — различается размер или содержимое; ➖ / ➕ — файл только в A / только в B; ❓ — нет хеша (сравнить нельзя).
+      Пути без учёта регистра. Клик по папке в дереве раскрывает список файлов этой папки.</div>
+    <div id="cmpHints"></div>
+    <div id="cmpResult"></div>
+  </section>
 </main>
 
 <footer>
@@ -248,7 +277,7 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':
 document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
   t.classList.add('active');
-  ['dups', 'folders', 'trash'].forEach(name => {
+  ['dups', 'folders', 'trash', 'cmp'].forEach(name => {
     $('#tab-' + name).style.display = t.dataset.tab === name ? '' : 'none';
   });
   if (t.dataset.tab === 'trash' && !dupGroupsData) loadDupFolders();
@@ -772,6 +801,156 @@ $('#btnMoveDups').onclick = async () => {
     btn.disabled = false;
   }
 };
+
+// ---------- сравнение двух папок ----------
+let cmpData = null;
+
+function cmpHint(which, html) {
+  let el = document.getElementById('cmpHint' + which);
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'cmpHint' + which;
+    el.className = 'card hint';
+    $('#cmpHints').appendChild(el);
+  }
+  el.innerHTML = html;
+  el.style.display = html ? '' : 'none';
+}
+
+function candLinks(list, which) {
+  if (!list || !list.length) return '';
+  return ' — возможно, вы имели в виду:<br>' + list.map(p =>
+    `<a href="#" class="cand" data-w="${which}" data-p="${esc(p)}">${esc(p)}</a>`).join('<br>');
+}
+
+// клик по варианту пути из кэша — единый обработчик (и для подсказок проверки,
+// и для ошибок сравнения)
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('a.cand');
+  if (!a) return;
+  e.preventDefault();
+  $('#cmp' + a.dataset.w).value = a.dataset.p;
+  cmpHint(a.dataset.w, '');
+});
+
+async function checkCmpFolder(which) {
+  const path = $('#cmp' + which).value.trim();
+  if (!path) { cmpHint(which, ''); return; }
+  cmpHint(which, 'Проверяю…');
+  const r = await fetch('/api/folders/check', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path })
+  });
+  const d = await r.json().catch(() => ({}));
+  if (d.found) {
+    cmpHint(which, `<span class="cmpok">✅ ${esc(d.path)}</span> — в кэше: ` +
+      `<b>${d.files_recursive.toLocaleString('ru')}</b> файлов (напрямую здесь: ${d.files_direct.toLocaleString('ru')}), ` +
+      `подпапок: <b>${d.subfolders}</b>`);
+  } else {
+    cmpHint(which, '<span class="cmpbad">❌ нет такой папки в кэше последнего скана</span>' +
+      candLinks(d.candidates, which));
+  }
+}
+
+async function runCompare() {
+  const a = $('#cmpA').value.trim(), b = $('#cmpB').value.trim();
+  const box = $('#cmpResult');
+  if (!a || !b) { box.innerHTML = '<div class="card">Укажите пути обеих папок.</div>'; return; }
+  box.innerHTML = '<div class="card">Сравниваю папки…</div>';
+  const r = await fetch('/api/folders/compare', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ a, b })
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const det = typeof d.detail === 'string' ? { error: d.detail } : (d.detail || { error: 'Ошибка сравнения' });
+    box.innerHTML = `<div class="card"><span class="cmpbad">❌ ${esc(det.error)}</span>` +
+      candLinks(det.candidates, det.which || 'A') + '</div>';
+    return;
+  }
+  cmpData = d;
+  renderCompare();
+}
+
+function renderCompare() {
+  const d = cmpData, t = d.totals, box = $('#cmpResult');
+  const n = x => x.toLocaleString('ru');
+  let html = '<div class="card"><div class="summary">' +
+    `A: <b>${esc(d.a)}</b><br>B: <b>${esc(d.b)}</b><br>` +
+    `Одинаковых: <b class="cmpok">${n(t.same)}</b> · ` +
+    `различается: <b class="cmpbad">${n(t.diff)}</b> · ` +
+    `только в A: <b>${n(t.only_a)}</b> · только в B: <b class="cmpadd">${n(t.only_b)}</b>` +
+    (t.unknown ? ` · нет хеша: <b class="cmpdim">${n(t.unknown)}</b>` : '') + '</div>';
+  if (!t.diff && !t.only_a && !t.only_b && !t.unknown)
+    html += '<div class="hint"><span class="cmpok">Папки идентичны файл в файл ✅</span></div>';
+  if (d.files_truncated)
+    html += '<div class="hint">Список файлов ограничен 20 000 — счётчики в дереве при этом точные.</div>';
+  html += '</div>';
+  box.innerHTML = html;
+
+  const filesByRel = {};
+  d.files.forEach(f => (filesByRel[f.rel] = filesByRel[f.rel] || []).push(f));
+  Object.values(filesByRel).forEach(arr => arr.sort((x, y) => x.name.localeCompare(y.name, 'ru')));
+
+  const diffOnly = $('#cmpDiffOnly').checked;
+  const list = document.createElement('div');
+  list.className = 'card';
+  let rows = 0;
+  d.folders.forEach(node => {
+    const diffs = node.diff + node.only_a + node.only_b + node.unknown;
+    if (diffOnly && !diffs && node.rel !== '') return;  // совпадающие поддеревья сворачиваем
+    const el = document.createElement('div');
+    el.className = 'cmprow';
+    el.style.paddingLeft = (10 + node.depth * 18) + 'px';
+    const cnt = [];
+    if (node.same) cnt.push(`<span class="cmpok">✅ ${n(node.same)}</span>`);
+    if (node.diff) cnt.push(`<span class="cmpbad">⚠ ${n(node.diff)}</span>`);
+    if (node.only_a) cnt.push(`<span>➖ ${n(node.only_a)}</span>`);
+    if (node.only_b) cnt.push(`<span class="cmpadd">➕ ${n(node.only_b)}</span>`);
+    if (node.unknown) cnt.push(`<span class="cmpdim">❓ ${n(node.unknown)}</span>`);
+    const own = (filesByRel[node.rel] || []).length;
+    const label = node.rel === '' ? '🎯 корень выбора' : '📁 ' + esc(node.rel.split('\\').pop());
+    el.innerHTML = `<span>${label}</span>` +
+      (diffs === 0 && node.same ? `<span class="cmpdim">всё совпадает (${n(node.same)})</span>` : cnt.join(' ')) +
+      (own ? `<span class="cmpdim">▸ ${n(own)} файл(ов) здесь</span>` : '');
+    el.onclick = () => {
+      const nx = el.nextElementSibling;
+      if (nx && nx.classList.contains('cmpfiles')) { nx.remove(); return; }
+      const arr = filesByRel[node.rel] || [];
+      const fs = document.createElement('div');
+      fs.className = 'cmpfiles';
+      fs.style.paddingLeft = (10 + node.depth * 18) + 'px';
+      if (!arr.length) {
+        fs.innerHTML = '<div class="cmpdim">Прямых файлов в этой папке нет — они все в подпапках.</div>';
+      } else {
+        fs.innerHTML = arr.map(f => {
+          const ic = { same: '✅', diff: '⚠', only_a: '➖', only_b: '➕', unknown: '❓' }[f.status];
+          let det;
+          if (f.status === 'same') det = fmtBytes(f.size_a);
+          else if (f.status === 'only_a') det = fmtBytes(f.size_a) + ' — только в A';
+          else if (f.status === 'only_b') det = fmtBytes(f.size_b) + ' — только в B';
+          else if (f.status === 'unknown') det = 'сравнить нельзя: ' + fmtBytes(f.size_a || 0) + ' ↔ ' + fmtBytes(f.size_b || 0) + ', нет хеша';
+          else det = fmtBytes(f.size_a || 0) + ' ↔ ' + fmtBytes(f.size_b || 0) +
+            (f.size_a === f.size_b ? ` — размер тот же, содержимое разное (${f.hash_a} ↔ ${f.hash_b})` : '');
+          return `<div class="cmpfile"><span>${ic}</span><span>${esc(f.name)}</span><span class="cmpdim">${det}</span></div>`;
+        }).join('');
+      }
+      el.after(fs);
+    };
+    list.appendChild(el);
+    rows++;
+  });
+  if (!rows) list.innerHTML = '<div class="cmpdim">Все подпапки совпадают полностью — снимите фильтр, чтобы увидеть всё дерево.</div>';
+  box.appendChild(list);
+}
+
+$('#btnCheckA').onclick = () => checkCmpFolder('A');
+$('#btnCheckB').onclick = () => checkCmpFolder('B');
+$('#btnCompare').onclick = runCompare;
+$('#cmpDiffOnly').onchange = () => { if (cmpData) renderCompare(); };
+['cmpA', 'cmpB'].forEach(id => {
+  $('#' + id).onkeydown = e => { if (e.key === 'Enter') runCompare(); };
+});
 
 // Пульс для сервера: автозавершение, если браузер закрыт (см. /api/alive).
 // Во время скана pollStatus продолжает опрашивать статус, а этот таймер идёт

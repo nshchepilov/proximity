@@ -75,7 +75,7 @@ if _NO_CONSOLE:
 _load_dotenv()
 
 DEFAULT_ROOT = os.environ.get("PHOTO_ROOT") or os.path.expanduser("~/Pictures")
-APP_VERSION = "0.5"       # версия приложения: GUI, /api/status, тег git v0.5
+APP_VERSION = "0.6"       # версия приложения: GUI, /api/status, тег git v0.6
 CHUNK = 8 * 1024 * 1024
 HASH_RETRIES = 5          # попыток прочитать файл для хеширования
 HASH_RETRY_DELAY = 5.0    # пауза между попытками, секунд
@@ -826,12 +826,25 @@ class DiffModel(BaseModel):
     b: str
 
 
+class CheckFolderModel(BaseModel):
+    path: str
+
+
+class CompareModel(BaseModel):
+    a: str
+    b: str
+
+
 MAX_EXPAND_GROUPS = 500
 MAX_EXPAND_CHIPS = 200
 
 MAX_DIFF_FOLDERS = 500
 MAX_DIFF_FILE_FOLDERS = 300
 MAX_DIFF_FILES_PER_FOLDER = 200
+
+# сравнение двух папок: список файлов ограничиваем, счётчики всегда точные
+MAX_COMPARE_FILES = 20000
+MAX_COMPARE_CANDIDATES = 10
 
 
 def _inside_root(p, root):
@@ -1197,6 +1210,212 @@ def api_folders_diff(m: DiffModel):
         if not _inside_root(p, root):
             raise HTTPException(400, f"Папка {label} вне корня сканирования")
     return _folder_diff(m.a, m.b, sid)
+
+
+def _cache_folder_map(conn, scan_id):
+    """Папка-кэша: нормализованный (регистр/разделители) путь → исходный путь."""
+    return {
+        os.path.normcase(r["path"]): r["path"]
+        for r in conn.execute("SELECT path FROM folders WHERE scan_id=?", (scan_id,))
+    }
+
+
+def _folder_candidates(folder_map, query, limit=MAX_COMPARE_CANDIDATES):
+    """Подсказки при опечатке: папки кэша, чей путь содержит введённую строку
+    (приоритет) или её последний сегмент."""
+    q = os.path.normcase(query.strip().strip('"').rstrip("\\/"))
+    if not q:
+        return []
+    last = q.rsplit(os.sep, 1)[-1]
+    hits = []
+    for nk, path in folder_map.items():
+        if q in nk:
+            hits.append((0, len(path), path))
+        elif last and last in nk.rsplit(os.sep, 1)[-1]:
+            hits.append((1, len(path), path))
+    hits.sort()
+    return [p for _, _, p in hits[:limit]]
+
+
+def _folder_check_info(canon, scan_id):
+    """Сводка по папке из кэша: файлов (здесь и рекурсивно), подпапок."""
+    prefix = os.path.normcase(canon) + os.sep
+    files_direct = files_recursive = subfolders = 0
+    conn = db_connect()
+    try:
+        for r in conn.execute("SELECT path FROM files WHERE scan_id=?", (scan_id,)):
+            nk = os.path.normcase(r["path"])
+            if nk.startswith(prefix):
+                files_recursive += 1
+                if os.sep not in nk[len(prefix):]:
+                    files_direct += 1
+        for r in conn.execute("SELECT path FROM folders WHERE scan_id=?", (scan_id,)):
+            nk = os.path.normcase(r["path"])
+            if nk.startswith(prefix) and os.sep not in nk[len(prefix):]:
+                subfolders += 1
+    finally:
+        conn.close()
+    return {
+        "found": True,
+        "path": canon,
+        "files_direct": files_direct,
+        "files_recursive": files_recursive,
+        "subfolders": subfolders,
+    }
+
+
+@app.post("/api/folders/check")
+def api_folders_check(m: CheckFolderModel):
+    """Проверка вручную введённого пути папки по кэшу последнего скана.
+
+    Совпадение без учёта регистра (как в проводнике); если папки нет —
+    возвращает варианты путей из кэша (в GUI они кликабельны).
+    """
+    sid = latest_scan_id()
+    if not sid:
+        raise HTTPException(400, "Нет данных скана — сначала запустите скан")
+    conn = db_connect()
+    try:
+        folder_map = _cache_folder_map(conn, sid)
+    finally:
+        conn.close()
+    canon = folder_map.get(os.path.normcase(os.path.abspath(m.path.strip().strip('"'))))
+    if canon:
+        return _folder_check_info(canon, sid)
+    return {"found": False, "candidates": _folder_candidates(folder_map, m.path)}
+
+
+def _compare_folder_trees(ca, cb, file_rows):
+    """Строгое сравнение двух поддеревьев из кэша.
+
+    Файл одинаков, если совпали относительный путь (без учёта регистра),
+    размер и SHA-256; если с одной из сторон хеша нет — файл попадает в
+    «нельзя сравнить» и различающимся не считается (как в правиле корзины
+    папок). Счётчики по папкам — рекурсивно до корня; список файлов
+    ограничивается MAX_COMPARE_FILES, счётчики всегда точные.
+    """
+    def subtree(base):
+        # нормализованный относительный путь → (строка файла,rel в исходном регистре)
+        prefix = os.path.normcase(base) + os.sep
+        out = {}
+        for r in file_rows:
+            nk = os.path.normcase(r["path"])
+            if nk.startswith(prefix):
+                out[nk[len(prefix):]] = (r, r["path"][len(base) + 1:])
+        return out
+
+    fa, fb = subtree(ca), subtree(cb)
+
+    def rel_dir(drel):
+        return drel.rsplit(os.sep, 1)[0] if os.sep in drel else ""
+
+    # отображаемые относительные пути папок (приоритет — написание со стороны A)
+    disp = {}
+    for _, (_, drel) in fa.items():
+        disp.setdefault(os.path.normcase(rel_dir(drel)), rel_dir(drel))
+    for _, (_, drel) in fb.items():
+        disp.setdefault(os.path.normcase(rel_dir(drel)), rel_dir(drel))
+
+    cats = {"same": 0, "diff": 0, "only_a": 0, "only_b": 0, "unknown": 0}
+    per_folder = {}
+    files_out = []
+
+    def bump(rel_dir_norm, key):
+        node = rel_dir_norm
+        while True:
+            d = per_folder.setdefault(
+                node, {"same": 0, "diff": 0, "only_a": 0, "only_b": 0, "unknown": 0}
+            )
+            d[key] += 1
+            if not node:
+                break
+            node = node.rsplit(os.sep, 1)[0] if os.sep in node else ""
+
+    def add_file(k, status, ra, rb, name):
+        cats[status] += 1
+        rel_dir_norm = k.rsplit(os.sep, 1)[0] if os.sep in k else ""
+        bump(rel_dir_norm, status)
+        if len(files_out) < MAX_COMPARE_FILES:
+            files_out.append({
+                "rel": disp.get(rel_dir_norm, rel_dir_norm),
+                "name": name,
+                "status": status,
+                "size_a": ra["size"] if ra else None,
+                "size_b": rb["size"] if rb else None,
+                "hash_a": (ra["hash"] or "")[:12] if ra else None,
+                "hash_b": (rb["hash"] or "")[:12] if rb else None,
+            })
+
+    for k, (ra, _) in fa.items():
+        entry_b = fb.get(k)
+        if entry_b is None:
+            add_file(k, "only_a", ra, None, ra["name"])
+            continue
+        rb = entry_b[0]
+        if ra["size"] != rb["size"]:
+            status = "diff"
+        elif ra["hash"] and rb["hash"]:
+            status = "same" if ra["hash"] == rb["hash"] else "diff"
+        else:
+            status = "unknown"
+        add_file(k, status, ra, rb, ra["name"])
+    for k, (rb, _) in fb.items():
+        if k not in fa:
+            add_file(k, "only_b", None, rb, rb["name"])
+
+    folders = []
+    for nrel in sorted(per_folder):
+        d = per_folder[nrel]
+        folders.append(
+            {
+                "rel": disp.get(nrel, nrel),
+                "depth": nrel.count(os.sep),
+                "same": d["same"], "diff": d["diff"],
+                "only_a": d["only_a"], "only_b": d["only_b"], "unknown": d["unknown"],
+            }
+        )
+    return {
+        "a": ca,
+        "b": cb,
+        "totals": cats,
+        "folders": folders,
+        "files": files_out,
+        "files_truncated": sum(cats.values()) > MAX_COMPARE_FILES,
+    }
+
+
+@app.post("/api/folders/compare")
+def api_folders_compare(m: CompareModel):
+    """Сравнение двух папок из кэша (вкладка «Сравнение папок»).
+
+    Только данные последнего скана; папки должны быть в кэше (иначе 400 с
+    вариантами путей). Сравнение файлов строгое: относительный путь +
+    размер + SHA-256.
+    """
+    sid = latest_scan_id()
+    if not sid:
+        raise HTTPException(400, "Нет данных скана — сначала запустите скан")
+    conn = db_connect()
+    try:
+        folder_map = _cache_folder_map(conn, sid)
+        na = os.path.normcase(os.path.abspath(m.a.strip().strip('"')))
+        nb = os.path.normcase(os.path.abspath(m.b.strip().strip('"')))
+        ca, cb = folder_map.get(na), folder_map.get(nb)
+        if not ca or not cb:
+            which, query = ("A", m.a) if not ca else ("B", m.b)
+            raise HTTPException(400, {
+                "error": f"Папка {which} не найдена в кэше последнего скана",
+                "which": which,
+                "candidates": _folder_candidates(folder_map, query),
+            })
+        if na == nb:
+            raise HTTPException(400, "Папки A и B — одна и та же папка")
+        file_rows = conn.execute(
+            "SELECT path, name, size, hash FROM files WHERE scan_id=?", (sid,)
+        ).fetchall()
+    finally:
+        conn.close()
+    return _compare_folder_trees(ca, cb, file_rows)
 
 
 @app.get("/api/file/{fid}/raw")
