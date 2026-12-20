@@ -138,10 +138,10 @@
 </div>
 
 <div class="tabs">
-  <div class="tab active" data-tab="dups">Дубликаты файлов</div>
-  <div class="tab" data-tab="folders">Схожие папки</div>
-  <div class="tab" data-tab="trash">Корзина папок</div>
-  <div class="tab" data-tab="cmp">Сравнение папок</div>
+  <div class="tab active" data-tab="dups" role="tab" tabindex="0" aria-selected="true">Дубликаты файлов</div>
+  <div class="tab" data-tab="folders" role="tab" tabindex="0" aria-selected="false">Схожие папки</div>
+  <div class="tab" data-tab="trash" role="tab" tabindex="0" aria-selected="false">Корзина папок</div>
+  <div class="tab" data-tab="cmp" role="tab" tabindex="0" aria-selected="false">Сравнение папок</div>
 </div>
 
 <main>
@@ -272,22 +272,47 @@
 <script>
 const $ = s => document.querySelector(s);
 const fmtBytes = n => { if (n >= 1e12) return (n/1e12).toFixed(2)+' ТБ'; if (n>=1e9) return (n/1e9).toFixed(2)+' ГБ'; if (n>=1e6) return (n/1e6).toFixed(1)+' МБ'; if (n>=1e3) return (n/1e3).toFixed(0)+' КБ'; return n+' Б'; };
-const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
-  document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+// fetch с разбором ошибки: сервер отдаёт текст ошибки и в 4xx, и в 5xx —
+// без этой проверки GUI молча показывает пустые или неверные данные
+async function jfetch(url, opts) {
+  const r = await fetch(url, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const msg = (data && data.detail) ? (typeof data.detail === 'string' ? data.detail : data.detail.error || 'Ошибка') : ('HTTP ' + r.status);
+    throw new Error(msg);
+  }
+  return data;
+}
+
+function activateTab(t) {
+  document.querySelectorAll('.tab').forEach(x => {
+    x.classList.remove('active');
+    x.setAttribute('aria-selected', 'false');
+  });
   t.classList.add('active');
+  t.setAttribute('aria-selected', 'true');
   ['dups', 'folders', 'trash', 'cmp'].forEach(name => {
     $('#tab-' + name).style.display = t.dataset.tab === name ? '' : 'none';
   });
   if (t.dataset.tab === 'trash' && !dupGroupsData) loadDupFolders();
+}
+document.querySelectorAll('.tab').forEach(t => {
+  t.onclick = () => activateTab(t);
+  // вкладки доступны с клавиатуры (Tab + Enter/Space)
+  t.onkeydown = e => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activateTab(t); }
+  };
 });
 
 $('#threshVal') && ($('#foldThresh').oninput = e => $('#threshVal').textContent = e.target.value + '%');
 
 async function loadConfig() {
-  const r = await fetch('/api/config'); const c = await r.json();
-  $('#rootLabel').textContent = 'Корень: ' + c.root;
+  try {
+    const c = await jfetch('/api/config');
+    $('#rootLabel').textContent = 'Корень: ' + c.root;
+  } catch (e) { $('#rootLabel').textContent = 'Корень: — (сервер недоступен)'; }
 }
 
 let pollTimer = null;
@@ -301,7 +326,8 @@ const TITLES = {
 };
 
 function setStatus(phase, progress, message) {
-  const cur = STEP_IDX[phase];
+  // «Готово» — все три шага позади (иначе после завершения шкалы серые)
+  const cur = phase === 'done' ? 3 : STEP_IDX[phase];
   document.querySelectorAll('.step').forEach((el, i) => {
     el.classList.toggle('active', cur === i);
     el.classList.toggle('done', cur !== undefined && i < cur);
@@ -324,7 +350,7 @@ function schedule(ms) { clearTimeout(pollTimer); pollTimer = setTimeout(pollStat
 
 async function pollStatus() {
   try {
-    const s = await (await fetch('/api/status')).json();
+    const s = await jfetch('/api/status');
     scanRoot = s.root || '';
     if (s.version) { $('#verLabel').textContent = 'v' + s.version; $('#footVer').textContent = 'v' + s.version; }
     setStatus(s.phase, s.progress, s.message);
@@ -342,14 +368,20 @@ async function pollStatus() {
     }
     lastPhase = s.phase;
   } catch (e) {
-    setStatus('error', null, 'Сервер недоступен — проверьте, что запущен python app.py');
+    setStatus('error', null, 'Сервер недоступен — проверьте, что запущен run.bat');
+    $('#btnScan').disabled = false;  // кнопка не должна залипать при сетевой ошибке
     schedule(5000);
   }
 }
 
 $('#btnScan').onclick = async () => {
   $('#btnScan').disabled = true;
-  await fetch('/api/scan', {method:'POST'});
+  try {
+    await jfetch('/api/scan', {method:'POST'});
+  } catch (e) {
+    alert('Не удалось начать скан: ' + e.message);
+    $('#btnScan').disabled = false;
+  }
   pollStatus();
 };
 $('#btnRefreshCfg').onclick = loadConfig;
@@ -360,11 +392,29 @@ function dupParams() {
   return `mode=${$('#dupMode').value}&min_size=${$('#dupMinSize').value||0}&ext=${encodeURIComponent($('#dupExt').value)}&q=${encodeURIComponent($('#dupQ').value)}`;
 }
 
+// выбор «оставить этот файл» переживает перерисовку списка (ключ — id файла)
+const dupKeepTouched = new Map();
+
 async function loadDups() {
-  const r = await fetch('/api/duplicates?' + dupParams());
-  dupsData = await r.json();
+  try {
+    dupsData = await jfetch('/api/duplicates?' + dupParams());
+  } catch (e) {
+    dupsData = null;
+    $('#dupsSummary').innerHTML = '<span class="err">' + esc(e.message) + '</span>';
+    $('#dupsList').innerHTML = '';
+    return;
+  }
+  const ids = new Set();
+  dupsData.groups.forEach(g => g.files.forEach(f => ids.add(f.id)));
+  for (const k of dupKeepTouched.keys()) if (!ids.has(k)) dupKeepTouched.delete(k);
   renderDups();
 }
+
+$('#dupsList').addEventListener('change', e => {
+  if (!e.target.matches('input[type=checkbox]') || !dupsData) return;
+  const f = dupsData.groups[+e.target.dataset.g].files[+e.target.dataset.f];
+  if (f) dupKeepTouched.set(f.id, e.target.checked);
+});
 
 function renderDups() {
   if (!dupsData) return;
@@ -377,8 +427,11 @@ function renderDups() {
     const keepFirst = $('#keepFirst').checked ? [0] : [];
     let rows = '';
     g.files.forEach((f, i) => {
+      const isChecked = dupKeepTouched.has(f.id)
+        ? dupKeepTouched.get(f.id)
+        : keepFirst.includes(i);
       rows += `<tr>
-        <td><input type="checkbox" data-g="${gi}" data-f="${i}" ${keepFirst.includes(i)?'checked':''}></td>
+        <td><input type="checkbox" data-g="${gi}" data-f="${i}" ${isChecked?'checked':''}></td>
         <td class="path">${esc(f.path)}</td>
         <td>${fmtBytes(f.size)}</td>
       </tr>`;
@@ -408,9 +461,14 @@ $('#btnExportDups').onclick = async () => {
     keep.push(dupsData.groups[gi].files[fi].id);
   });
   const body = JSON.stringify({ mode: $('#dupMode').value, min_size:+($('#dupMinSize').value||0), ext:$('#dupExt').value, q:$('#dupQ').value, keep });
-  const r = await fetch('/api/export/duplicates', {method:'POST', headers:{'Content-Type':'application/json'}, body});
-  const blob = await r.blob();
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'duplicates.csv'; a.click();
+  try {
+    const r = await fetch('/api/export/duplicates', {method:'POST', headers:{'Content-Type':'application/json'}, body});
+    if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.detail || ('HTTP ' + r.status)); }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href = url; a.download = 'duplicates.csv'; a.click();
+    URL.revokeObjectURL(url);
+  } catch (e) { alert('Экспорт не удался: ' + e.message); }
 };
 
 // ---------- папки ----------
@@ -420,9 +478,13 @@ function foldParams() { return `threshold=${($('#foldThresh').value/100)}&min_co
 async function loadFolders() {
   $('#expandCard').style.display = 'none';
   $('#foldersList').style.display = '';
-  const r = await fetch('/api/folders?' + foldParams());
-  foldersData = await r.json();
-  renderFolders();
+  try {
+    foldersData = await jfetch('/api/folders?' + foldParams());
+    renderFolders();
+  } catch (e) {
+    foldersData = null;
+    $('#foldersList').innerHTML = '<div class="card"><span class="err">' + esc(e.message) + '</span></div>';
+  }
 }
 
 function renderFolders() {
@@ -528,11 +590,15 @@ async function expandPair(a, b) {
     threshold: ($('#foldThresh').value / 100),
     min_common: +($('#foldMinCommon').value || 1),
   });
-  const r = await fetch('/api/folders/expand', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) return alert(data.detail || 'Ошибка подъёма на уровень: HTTP ' + r.status);
-  showExpand(data);
-  $('#expandCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  try {
+    const r = await fetch('/api/folders/expand', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) return alert(data.detail || 'Ошибка подъёма на уровень: HTTP ' + r.status);
+    showExpand(data);
+    $('#expandCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (e) {
+    alert('Подъём на уровень не выполнен: ' + e.message);
+  }
 }
 
 document.addEventListener('click', e => {
@@ -630,22 +696,23 @@ function renderDiff(d) {
   body.innerHTML = html;
 }
 
+let diffSeq = 0;
 async function showDiff(a, b) {
   const body = $('#diffBody');
   $('#diffSubtitle').textContent = `${a} ↔ ${b}`;
   body.innerHTML = '<div class="hint">Считаю diff…</div>';
   openDiffModal();
-  const r = await fetch('/api/folders/diff', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ a, b }),
-  });
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    body.innerHTML = `<div class="err">${esc(data.detail || 'Ошибка diff: HTTP ' + r.status)}</div>`;
-    return;
+  const seq = ++diffSeq;  // если открыли второй diff раньше ответа — первый не перезапишет
+  try {
+    const data = await jfetch('/api/folders/diff', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ a, b }),
+    });
+    if (seq === diffSeq) renderDiff(data);
+  } catch (e) {
+    if (seq === diffSeq) body.innerHTML = `<div class="err">${esc(e.message)}</div>`;
   }
-  renderDiff(data);
 }
 
 document.addEventListener('click', e => {
@@ -687,9 +754,14 @@ $('#btnExpandBack').onclick = () => {
 };
 
 $('#btnExportFolders').onclick = async () => {
-  const r = await fetch('/api/export/folders?' + foldParams());
-  const blob = await r.blob();
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'similar_folders.csv'; a.click();
+  try {
+    const r = await fetch('/api/export/folders?' + foldParams());
+    if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.detail || ('HTTP ' + r.status)); }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href = url; a.download = 'similar_folders.csv'; a.click();
+    URL.revokeObjectURL(url);
+  } catch (e) { alert('Экспорт не удался: ' + e.message); }
 };
 
 // ---------- корзина папок ----------
@@ -715,25 +787,29 @@ function parentRel(p) {
 }
 
 async function saveTrash() {
-  const r = await fetch('/api/trash', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ trash: $('#trashPath').value })
-  });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) return alert(d.detail || 'Не удалось сохранить папку корзины');
-  $('#trashPath').value = d.trash;
+  try {
+    const r = await fetch('/api/trash', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trash: $('#trashPath').value })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) return alert(d.detail || 'Не удалось сохранить папку корзины');
+    $('#trashPath').value = d.trash;
+  } catch (e) {
+    alert('Не удалось сохранить папку корзины: ' + e.message);
+  }
 }
 
 async function loadDupFolders() {
-  const r = await fetch('/api/dup-folders?min_files=' + (+$('#dupMinFiles').value || 1));
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    $('#dupFoldersList').innerHTML = '<div class="card">' + esc(d.detail || 'Ошибка загрузки списка') + '</div>';
-    return;
+  try {
+    const d = await jfetch('/api/dup-folders?min_files=' + (+$('#dupMinFiles').value || 1));
+    dupGroupsData = d;
+    // поле корзины не перезаписываем, если пользователь уже печатает в нём
+    if (d.trash && document.activeElement !== $('#trashPath')) $('#trashPath').value = d.trash;
+    renderDupFolders();
+  } catch (e) {
+    $('#dupFoldersList').innerHTML = '<div class="card"><span class="err">' + esc(e.message) + '</span></div>';
   }
-  dupGroupsData = d;
-  if (d.trash) $('#trashPath').value = d.trash;
-  renderDupFolders();
 }
 
 function renderDupFolders() {
@@ -787,8 +863,7 @@ $('#btnMoveDups').onclick = async () => {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ paths })
     });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) return alert(d.detail || 'Ошибка переноса: HTTP ' + r.status);
+    if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.detail || 'Ошибка переноса'); }
     let msg = `Перенесено в корзину: ${d.moved.length}`;
     d.moved.slice(0, 10).forEach(m => { msg += `\n${m.from}\n   → ${m.to}`; });
     if (d.moved.length > 10) msg += `\n… и ещё ${d.moved.length - 10}`;
@@ -797,6 +872,8 @@ $('#btnMoveDups').onclick = async () => {
     }
     alert(msg);
     loadDupFolders();
+  } catch (e) {
+    alert('Перенос не выполнен: ' + e.message);
   } finally {
     btn.disabled = false;
   }
@@ -820,7 +897,7 @@ function cmpHint(which, html) {
 function candLinks(list, which) {
   if (!list || !list.length) return '';
   return ' — возможно, вы имели в виду:<br>' + list.map(p =>
-    `<a href="#" class="cand" data-w="${which}" data-p="${esc(p)}">${esc(p)}</a>`).join('<br>');
+    `<a href="#" class="cand" data-w="${esc(which)}" data-p="${esc(p)}">${esc(p)}</a>`).join('<br>');
 }
 
 // клик по варианту пути из кэша — единый обработчик (и для подсказок проверки,
@@ -837,39 +914,55 @@ async function checkCmpFolder(which) {
   const path = $('#cmp' + which).value.trim();
   if (!path) { cmpHint(which, ''); return; }
   cmpHint(which, 'Проверяю…');
-  const r = await fetch('/api/folders/check', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path })
-  });
-  const d = await r.json().catch(() => ({}));
-  if (d.found) {
-    cmpHint(which, `<span class="cmpok">✅ ${esc(d.path)}</span> — в кэше: ` +
-      `<b>${d.files_recursive.toLocaleString('ru')}</b> файлов (напрямую здесь: ${d.files_direct.toLocaleString('ru')}), ` +
-      `подпапок: <b>${d.subfolders}</b>`);
-  } else {
-    cmpHint(which, '<span class="cmpbad">❌ нет такой папки в кэше последнего скана</span>' +
-      candLinks(d.candidates, which));
+  try {
+    const d = await jfetch('/api/folders/check', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path })
+    });
+    if (d.found) {
+      cmpHint(which, `<span class="cmpok">✅ ${esc(d.path)}</span> — в кэше: ` +
+        `<b>${d.files_recursive.toLocaleString('ru')}</b> файлов (напрямую здесь: ${d.files_direct.toLocaleString('ru')}), ` +
+        `подпапок: <b>${d.subfolders}</b>`);
+    } else {
+      cmpHint(which, '<span class="cmpbad">❌ нет такой папки в кэше последнего скана</span>' +
+        candLinks(d.candidates, which));
+    }
+  } catch (e) {
+    // сетевая ошибка или 409 (идёт скан) — не выдаём «нет такой папки»,
+    // иначе пользователь решит, что пути нет на самом деле
+    cmpHint(which, '<span class="err">⚠ проверка не выполнена: ' + esc(e.message) + '</span>');
   }
 }
 
+let cmpBusy = false;
 async function runCompare() {
   const a = $('#cmpA').value.trim(), b = $('#cmpB').value.trim();
   const box = $('#cmpResult');
   if (!a || !b) { box.innerHTML = '<div class="card">Укажите пути обеих папок.</div>'; return; }
+  if (cmpBusy) return;  // двойной клик не запускает второе сравнение параллельно
+  cmpBusy = true;
+  $('#btnCompare').disabled = true;
   box.innerHTML = '<div class="card">Сравниваю папки…</div>';
-  const r = await fetch('/api/folders/compare', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ a, b })
-  });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    const det = typeof d.detail === 'string' ? { error: d.detail } : (d.detail || { error: 'Ошибка сравнения' });
-    box.innerHTML = `<div class="card"><span class="cmpbad">❌ ${esc(det.error)}</span>` +
-      candLinks(det.candidates, det.which || 'A') + '</div>';
-    return;
+  try {
+    const r = await fetch('/api/folders/compare', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ a, b })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const det = typeof d.detail === 'string' ? { error: d.detail } : (d.detail || { error: 'Ошибка сравнения' });
+      box.innerHTML = `<div class="card"><span class="cmpbad">❌ ${esc(det.error)}</span>` +
+        candLinks(det.candidates, det.which || 'A') + '</div>';
+      return;
+    }
+    cmpData = d;
+    renderCompare();
+  } catch (e) {
+    box.innerHTML = `<div class="card"><span class="err">⚠ ${esc(e.message)}</span></div>`;
+  } finally {
+    cmpBusy = false;
+    $('#btnCompare').disabled = false;
   }
-  cmpData = d;
-  renderCompare();
 }
 
 function renderCompare() {
@@ -931,7 +1024,7 @@ function renderCompare() {
           else if (f.status === 'only_b') det = fmtBytes(f.size_b) + ' — только в B';
           else if (f.status === 'unknown') det = 'сравнить нельзя: ' + fmtBytes(f.size_a || 0) + ' ↔ ' + fmtBytes(f.size_b || 0) + ', нет хеша';
           else det = fmtBytes(f.size_a || 0) + ' ↔ ' + fmtBytes(f.size_b || 0) +
-            (f.size_a === f.size_b ? ` — размер тот же, содержимое разное (${f.hash_a} ↔ ${f.hash_b})` : '');
+            (f.size_a === f.size_b ? ` — размер тот же, содержимое разное (${esc(f.hash_a || '')} ↔ ${esc(f.hash_b || '')})` : '');
           return `<div class="cmpfile"><span>${ic}</span><span>${esc(f.name)}</span><span class="cmpdim">${det}</span></div>`;
         }).join('');
       }
