@@ -22,6 +22,12 @@ BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "scan_cache.db"
 STATIC_DIR = BASE_DIR / "static"
 
+# Лог-файл: при запуске через pythonw (без консоли) весь вывод приложения
+# пишется сюда. Ротация: когда файл растёт сверх LOG_MAX_BYTES, он становится
+# proximity.log.1 (единственный бэкап) и начинается новый.
+LOG_PATH = BASE_DIR / "proximity.log"
+LOG_MAX_BYTES = 1024 * 1024   # 1 МБ на файл
+
 
 def _load_dotenv():
     """Загружает переменные из .env (если файл есть). Уже заданные не переопределяет."""
@@ -76,12 +82,6 @@ HASH_BATCH = 500          # размер пачки записи хешей в �
 MAX_PAIRS_STORED = 5000
 ALIVE_TIMEOUT = 90        # секунд без «пульса» браузера — сервер гаснет
 ALIVE_CHECK = 15          # период проверки watchdog'а и пауза двойной проверки
-
-# Лог-файл: при запуске через pythonw (без консоли) весь вывод приложения
-# пишется сюда. Ротация: когда файл растёт сверх LOG_MAX_BYTES, он становится
-# proximity.log.1 (единственный бэкап) и начинается новый.
-LOG_PATH = BASE_DIR / "proximity.log"
-LOG_MAX_BYTES = 1024 * 1024   # 1 МБ на файл
 
 app = FastAPI(title="proximity", version=APP_VERSION)
 
