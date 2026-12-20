@@ -53,6 +53,8 @@
   .group { border:1px solid var(--line); border-radius:8px; margin-bottom:10px; overflow:hidden; background:#161b23; }
   .group-head { display:flex; gap:14px; align-items:center; padding:9px 12px; cursor:pointer; flex-wrap:wrap; }
   .group-head:hover { background:#1c2330; }
+  .gname { font-weight:600; color:var(--acc); white-space:nowrap; }
+  .gparent { color:var(--dim); font-size:12px; word-break:break-all; }
   .badge { background:#243044; border-radius:5px; padding:2px 8px; font-size:12px; color:var(--dim); }
   .badge.warn { color:var(--warn); }
   table.files { width:100%; border-collapse:collapse; display:none; }
@@ -294,6 +296,7 @@ function schedule(ms) { clearTimeout(pollTimer); pollTimer = setTimeout(pollStat
 async function pollStatus() {
   try {
     const s = await (await fetch('/api/status')).json();
+    scanRoot = s.root || '';
     if (s.version) { $('#verLabel').textContent = 'v' + s.version; $('#footVer').textContent = 'v' + s.version; }
     setStatus(s.phase, s.progress, s.message);
     $('#actMeta').textContent =
@@ -662,6 +665,25 @@ $('#btnExportFolders').onclick = async () => {
 
 // ---------- корзина папок ----------
 let dupGroupsData = null;
+let scanRoot = '';  // корень скана из /api/status — пути в списке показываем относительно него
+
+// Имя папки и её родитель относительно корня скана: в заголовке карточки
+// сразу видно, из какого дерева папка (бывают одноимённые на разных глубинах).
+function relToRoot(p) {
+  if (scanRoot && p.length > scanRoot.length &&
+      p.slice(0, scanRoot.length + 1).toLowerCase() === (scanRoot + '\\').toLowerCase()) {
+    return p.slice(scanRoot.length + 1);
+  }
+  return p;
+}
+function folderName(p) {
+  const i = p.lastIndexOf('\\');
+  return i >= 0 ? p.slice(i + 1) : p;
+}
+function parentRel(p) {
+  const i = p.lastIndexOf('\\');
+  return relToRoot(i > 0 ? p.slice(0, i) : p);
+}
 
 async function saveTrash() {
   const r = await fetch('/api/trash', {
@@ -701,17 +723,18 @@ function renderDupFolders() {
     const el = document.createElement('div');
     el.className = 'group open';
     const rows = g.dups.map((p, di) =>
-      `<tr><td><input type="checkbox" class="dupck" data-g="${gi}" data-d="${di}" checked></td><td class="path">${esc(p)}</td></tr>`
+      `<tr><td><input type="checkbox" class="dupck" data-g="${gi}" data-d="${di}" checked></td><td class="path" title="${esc(p)}">${esc(relToRoot(p))}</td></tr>`
     ).join('');
     el.innerHTML = `
       <div class="group-head">
         <span class="badge">${g.count} файлов</span>
         <span class="badge warn">копий ×${g.dups.length + 1}</span>
-        <span class="path" style="flex:1;min-width:200px;">${esc(g.keep)}</span>
+        <span class="gname">📁 ${esc(folderName(g.keep))}</span>
+        <span class="gparent" style="flex:1;min-width:200px;" title="${esc(g.keep)}">${esc(parentRel(g.keep))}\\</span>
       </div>
       <table class="files">
-        <tr><th></th><th>Путь (галочка = перенести в корзину)</th></tr>
-        <tr><td></td><td class="path">✅ оставить — самый короткий путь: ${esc(g.keep)}</td></tr>
+        <tr><th></th><th>Путь относительно корня скана (галочка = перенести в корзину)</th></tr>
+        <tr><td></td><td class="path" title="${esc(g.keep)}">✅ оставить — самый короткий путь: ${esc(relToRoot(g.keep))}</td></tr>
         ${rows}
       </table>`;
     list.appendChild(el);

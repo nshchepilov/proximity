@@ -63,7 +63,8 @@ def _open_log():
 
 # При запуске через pythonw (без консоли) stdout/stderr равны None — весь
 # вывод приложения направляем в лог-файл, иначе print() падает.
-if sys.stdout is None or sys.stderr is None:
+_NO_CONSOLE = sys.stdout is None or sys.stderr is None
+if _NO_CONSOLE:
     _log_fh = _open_log()
     if sys.stdout is None:
         sys.stdout = _log_fh
@@ -74,7 +75,7 @@ if sys.stdout is None or sys.stderr is None:
 _load_dotenv()
 
 DEFAULT_ROOT = os.environ.get("PHOTO_ROOT") or os.path.expanduser("~/Pictures")
-APP_VERSION = "0.4"       # версия приложения: GUI, /api/status, тег git v0.4
+APP_VERSION = "0.5"       # версия приложения: GUI, /api/status, тег git v0.5
 CHUNK = 8 * 1024 * 1024
 HASH_RETRIES = 5          # попыток прочитать файл для хеширования
 HASH_RETRY_DELAY = 5.0    # пауза между попытками, секунд
@@ -1578,9 +1579,9 @@ if __name__ == "__main__":
         # сервер уже запущен — дубликат не поднимаем, просто открываем интерфейс
         webbrowser.open("http://127.0.0.1:8765")
     else:
-        # ярлык запуска (run.bat) выставляет этот флаг: после старта сервера
-        # автоматически открываем интерфейс в браузере по умолчанию
-        if os.environ.get("PROXIMITY_OPEN_BROWSER") == "1":
+        # ярлык запуска (run.bat) выставляет этот флаг; в безконсольном режиме
+        # (pythonw) интерфейс тоже открываем сами — иначе старт ничем не виден
+        if os.environ.get("PROXIMITY_OPEN_BROWSER") == "1" or _NO_CONSOLE:
             threading.Timer(1.5, lambda: webbrowser.open("http://127.0.0.1:8765")).start()
         config = uvicorn.Config(app, host="127.0.0.1", port=8765, log_level="info")
         server = uvicorn.Server(config)
