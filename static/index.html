@@ -220,6 +220,8 @@
     <div class="card" id="dupSumCard" style="display:none;">
       <div class="summary" id="dupSummary"></div>
       <span style="flex:1"></span>
+      <button id="btnDupAll" title="Отметить все папки-дубликаты" aria-label="Отметить все папки-дубликаты">☑</button>
+      <button id="btnDupNone" title="Снять все отметки" aria-label="Снять все отметки">☐</button>
       <button class="primary" id="btnMoveDups">🗑 Переместить отмеченные в корзину</button>
     </div>
 
@@ -848,6 +850,9 @@ function renderDupFolders() {
 
 $('#btnTrashSave').onclick = saveTrash;
 $('#btnDupFolders').onclick = loadDupFolders;
+// отметить все дубликаты / снять все отметки переноса
+$('#btnDupAll').onclick = () => document.querySelectorAll('#dupFoldersList .dupck').forEach(cb => { cb.checked = true; });
+$('#btnDupNone').onclick = () => document.querySelectorAll('#dupFoldersList .dupck').forEach(cb => { cb.checked = false; });
 
 $('#btnMoveDups').onclick = async () => {
   const paths = [];
@@ -859,11 +864,10 @@ $('#btnMoveDups').onclick = async () => {
   const btn = $('#btnMoveDups');
   btn.disabled = true;
   try {
-    const r = await fetch('/api/dup-folders/move', {
+    const d = await jfetch('/api/dup-folders/move', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ paths })
     });
-    if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.detail || 'Ошибка переноса'); }
     let msg = `Перенесено в корзину: ${d.moved.length}`;
     d.moved.slice(0, 10).forEach(m => { msg += `\n${m.from}\n   → ${m.to}`; });
     if (d.moved.length > 10) msg += `\n… и ещё ${d.moved.length - 10}`;

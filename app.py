@@ -75,7 +75,7 @@ if _NO_CONSOLE:
 _load_dotenv()
 
 DEFAULT_ROOT = os.environ.get("PHOTO_ROOT") or os.path.expanduser("~/Pictures")
-APP_VERSION = "0.7"       # версия приложения: GUI, /api/status, тег git v0.7
+APP_VERSION = "0.8"       # версия приложения: GUI, /api/status, тег git v0.8
 CHUNK = 8 * 1024 * 1024
 HASH_RETRIES = 5          # попыток прочитать файл для хеширования
 HASH_RETRY_DELAY = 5.0    # пауза между попытками, секунд
